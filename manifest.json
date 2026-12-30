@@ -1,7 +1,7 @@
 {
   "id": "astralsync",
   "name": "AstralSync",
-  "version": "0.1.11",
+  "version": "0.1.12",
   "minAppVersion": "1.13.0",
   "description": "Encrypt notes and folders locally with Argon2id and XChaCha20-Poly1305, review diffs, and sync backups to GitHub or Google Drive.",
   "author": "editinghero",
