@@ -149,6 +149,18 @@ Each encrypted `obj/<32-hex>.asb` blob contains one of three plaintext payloads:
 
 Incremental pushes leave existing remote pack blocks and segments immutable: unchanged files keep pointing to their original `remoteObjectId` / `packOffset` / `segments[]`, so only new or edited files are encrypted and uploaded. Locked files on disk are wrapped as their raw ciphertext inside the `sync-blob` layer, so the sync engine never needs item lock passwords to upload or download locked items.
 
+### 4.1 Config Backup & Safe Restore
+
+When `syncVaultConfig` is enabled (default `true`), safe files inside the vault config folder (for example `.obsidian/app.json`, `themes/`, `snippets/`, and `plugins/<other>/`) are included in remote sync and stored under the encrypted `SyncManifest`, which also records `configDir` so restores remap cleanly if a target vault uses a different config folder name.
+
+Always excluded from both backup and restore:
+- `<configDir>/plugins/astralsync/` (plugin `data.json`, tokens, backups, base snapshots, exports)
+- `<configDir>/workspace.json`, `<configDir>/workspace-mobile.json`, `<configDir>/obsidian.json`
+- `<configDir>/cache/`, `node_modules/`, `*.log`, `*.tmp`, `.DS_Store`, `Thumbs.db`
+- Absolute paths, Windows drive letters (`C:/...`), and `..` traversal segments
+
+Local vault locking (`Lock` on Home) never encrypts `<configDir>/` on disk.
+
 ## 5. Offline Decryption
 
 Use `scripts/offline-decrypt.mjs` (zero dependency on Obsidian; requires only Node.js + `libsodium-wrappers-sumo`):

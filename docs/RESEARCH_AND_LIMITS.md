@@ -20,7 +20,7 @@ No source code was copied from any of these projects. AstralSync is MIT-licensed
 ## Obsidian Mobile Limits
 
 - No Node.js built-ins (`fs`, `crypto`, `path`, `Buffer`) on mobile. Core code uses Web APIs and bundled libsodium WASM.
-- `requestUrl` buffers full responses in memory (no streaming). Envelope encryption chunks payloads at 1 MiB.
+- `requestUrl` buffers full responses in memory (no streaming). Envelope encryption chunks payloads at 1 MiB, sync uploads pack files `<= 7 MiB` into `7-8 MiB` `ASPK` blocks, and files `> 7 MiB` split into `<= 7 MiB` segments. Default per-file limit is `15 MiB` (overridable `1-200 MiB` in Settings for Desktop; PC encrypts/decrypts much faster than Android/iOS).
 - Android biometrics without PIN/pattern fallback require native Android `BiometricPrompt` code, which community plugins cannot ship inside Capacitor WebView, so biometrics are omitted.
 - `MetadataCache` reads raw bytes from disk directly, so outgoing links inside encrypted files are not indexed while locked.
 - Mobile OAuth uses external browser sign-in plus pasting the redirect URL or authorization code because Capacitor cannot bind a loopback HTTP server.

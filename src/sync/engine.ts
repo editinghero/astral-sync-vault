@@ -49,7 +49,7 @@ import {
 import { LeaseConflictError, RateLimitError, type SyncProvider } from "./providers/types";
 
 export interface VaultStorage {
-  listVaultFiles(): Promise<string[]>;
+  listVaultFiles(opts?: { includeConfigDir?: boolean }): Promise<string[]>;
   readBytes(logicalPath: string): Promise<Uint8Array>;
   writeBytes(logicalPath: string, data: Uint8Array): Promise<void>;
   deleteFile(logicalPath: string): Promise<void>;
@@ -103,15 +103,61 @@ export interface ResolveActionResult {
 
 const STATIC_IGNORED_PREFIXES = [".trash/", ".git/"];
 
+export function isConfigPath(logicalPath: string, configDir: string): boolean {
+  const normPath = logicalPath.replace(/\\/g, "/").replace(/^\/+/, "");
+  const normConfig = configDir.replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
+  if (!normConfig) return false;
+  return normPath === normConfig || normPath.startsWith(`${normConfig}/`);
+}
+
 export function shouldIgnoreVaultPath(
   logicalPath: string,
   configDir: string,
+  includeConfigDir = false,
 ): boolean {
-  const normConfig = configDir.replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
-  if (normConfig && (logicalPath === normConfig || logicalPath.startsWith(`${normConfig}/`))) {
+  const normPath = logicalPath.replace(/\\/g, "/").replace(/^\/+/, "");
+  // Reject absolute paths, Windows drive letters, or parent traversal segments.
+  if (!normPath || /^[A-Za-z]:/.test(normPath) || normPath.split("/").some((s) => s === "..")) {
     return true;
   }
-  return STATIC_IGNORED_PREFIXES.some((prefix) => logicalPath.startsWith(prefix));
+  if (STATIC_IGNORED_PREFIXES.some((prefix) => normPath.startsWith(prefix))) {
+    return true;
+  }
+  const baseName = normPath.split("/").pop()?.toLowerCase() ?? "";
+  if (baseName === ".ds_store" || baseName === "thumbs.db") {
+    return true;
+  }
+  const normConfig = configDir.replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
+  if (!normConfig) return false;
+  if (normPath === normConfig || normPath.startsWith(`${normConfig}/`)) {
+    if (!includeConfigDir) return true;
+    const rel = normPath === normConfig ? "" : normPath.slice(normConfig.length + 1);
+    if (!rel) return true;
+    // Always exclude AstralSync's own folder (secrets, data.json, backups, base, exports)
+    if (rel === "plugins/astralsync" || rel.startsWith("plugins/astralsync/")) return true;
+    // Always exclude volatile workspace layouts, vault-path registry, caches, logs, and node_modules
+    if (/^workspace(?:-mobile)?\.json$/i.test(rel)) return true;
+    if (rel.toLowerCase() === "obsidian.json") return true;
+    if (rel.toLowerCase().endsWith(".log") || rel.toLowerCase().endsWith(".tmp")) return true;
+    if (rel === "cache" || rel.startsWith("cache/")) return true;
+    if (rel.split("/").includes("node_modules")) return true;
+    return false;
+  }
+  return false;
+}
+
+function remapRestoredPath(
+  logicalPath: string,
+  sourceConfigDir: string | undefined,
+  targetConfigDir: string,
+): string {
+  const normSrc = (sourceConfigDir ?? "").replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
+  const normDst = targetConfigDir.replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
+  if (!normSrc || !normDst || normSrc === normDst) return logicalPath;
+  if (logicalPath.startsWith(`${normSrc}/`)) {
+    return `${normDst}/${logicalPath.slice(normSrc.length + 1)}`;
+  }
+  return logicalPath;
 }
 
 export class SyncEngine {
@@ -296,13 +342,18 @@ export class SyncEngine {
     }
   }
 
+  private shouldIncludeConfigDir(): boolean {
+    return this.getSettings().syncVaultConfig !== false;
+  }
+
   async scanLocalFiles(
     onProgress?: (done: number, total: number) => void,
     opts?: { skipOversizedBytes?: number; outSkipped?: SkippedLargeFile[] },
   ): Promise<Record<string, LocalFileSnapshot>> {
-    const all = await this.storage.listVaultFiles();
+    const includeConfig = this.shouldIncludeConfigDir();
+    const all = await this.storage.listVaultFiles({ includeConfigDir: includeConfig });
     const configDir = this.getConfigDir();
-    const paths = all.filter((logicalPath) => !shouldIgnoreVaultPath(logicalPath, configDir));
+    const paths = all.filter((logicalPath) => !shouldIgnoreVaultPath(logicalPath, configDir, includeConfig));
     const out: Record<string, LocalFileSnapshot> = {};
     for (let i = 0; i < paths.length; i++) {
       const logicalPath = paths[i];
@@ -1391,6 +1442,7 @@ export class SyncEngine {
         deviceId: settings.device.deviceId,
         deviceName: settings.device.deviceName,
         syncedAt: new Date(this.nowFn()).toISOString(),
+        configDir: this.getConfigDir().replace(/\\/g, "/").replace(/^\/+|\/+$/g, "") || ".obsidian",
         files: manifestFiles,
         keyring: currentKeyring,
       };
@@ -1557,6 +1609,117 @@ export class SyncEngine {
       retainedObjectIds,
     });
     return true;
+  }
+
+  /**
+   * Restores an entire detected remote vault — or only themes, plugins, snippets,
+   * and safe settings when `configOnly: true`. Uses an ephemeral pack cache so
+   * each 7-8 MiB block is downloaded and decrypted once. Always excludes
+   * AstralSync's own plugin directory, workspace files, vault-path registry, and
+   * unsafe/absolute paths.
+   */
+  async restoreRemoteVault(
+    onProgress?: (pct: number, step: string) => void,
+    opts?: { configOnly?: boolean },
+  ): Promise<{
+    restoredCount: number;
+    skippedLargeFiles: SkippedLargeFile[];
+    configRestored: boolean;
+    revisionId: string;
+  }> {
+    this.assertNetworkAllowed();
+    const provider = this.primaryProvider;
+    if (!provider || !provider.isConfigured()) {
+      throw new Error("No primary sync provider configured.");
+    }
+    const settings = this.getSettings();
+    const pending = this.getPending();
+    const configDir = this.getConfigDir();
+    onProgress?.(5, "Reading remote vault index...");
+    const { headRefSha, manifest } = await this.readRemoteManifest(provider);
+    if (!manifest) {
+      throw new Error("No remote vault manifest found to restore.");
+    }
+
+    const sourceCfg = manifest.configDir || configDir;
+    const configOnly = Boolean(opts?.configOnly);
+    const entries = Object.values(manifest.files)
+      .filter((e) => !shouldIgnoreVaultPath(e.logicalPath, sourceCfg, true))
+      .filter((e) => (!configOnly ? true : isConfigPath(e.logicalPath, sourceCfg)))
+      .sort((a, b) => a.logicalPath.localeCompare(b.logicalPath));
+    const maxEncryptBytes = this.getMaxEncryptBytes();
+    const skippedLargeFiles: SkippedLargeFile[] = [];
+    const packCache = new Map<string, Uint8Array>();
+    let restoredCount = 0;
+    let configRestored = false;
+
+    try {
+      const total = Math.max(1, entries.length);
+      for (let i = 0; i < entries.length; i++) {
+        const entry = entries[i];
+        const targetPath = remapRestoredPath(entry.logicalPath, manifest.configDir, configDir);
+        if (shouldIgnoreVaultPath(targetPath, configDir, true)) {
+          continue;
+        }
+        const pct = 15 + Math.round(((i + 1) / total) * 80);
+        onProgress?.(pct, `Restoring ${i + 1}/${entries.length}...`);
+        if (i === 0 || (i + 1) % 5 === 0 || i + 1 === entries.length) {
+          await this.yieldUi();
+        }
+        if (this.isEncryptedSync() && entry.plainSize > maxEncryptBytes) {
+          skippedLargeFiles.push({
+            path: targetPath,
+            sizeBytes: entry.plainSize,
+            operation: "decrypt",
+          });
+          continue;
+        }
+        const { fileBytes, rawRemoteBlob } = await this.downloadAndDecryptEntry(
+          entry,
+          undefined,
+          packCache,
+        );
+        try {
+          await this.storage.writeBytes(targetPath, fileBytes);
+          await this.saveEntryBaseSnapshot({ ...entry, logicalPath: targetPath }, fileBytes, rawRemoteBlob);
+          restoredCount++;
+          if (isConfigPath(targetPath, configDir)) {
+            configRestored = true;
+          }
+        } finally {
+          zeroBytes(fileBytes);
+        }
+      }
+    } finally {
+      for (const buf of packCache.values()) zeroBytes(buf);
+      packCache.clear();
+    }
+
+    if (!configOnly) {
+      this.setBaseManifest(manifest);
+      settings.lastSyncedRevisionId = manifest.revisionId;
+      settings.lastPushedRevisionId =
+        manifest.deviceId === settings.device.deviceId ? manifest.revisionId : null;
+      settings.lastSyncedAt = manifest.syncedAt;
+      settings.lastSyncedByDevice = manifest.deviceName;
+      settings.lastSyncedByDeviceId = manifest.deviceId;
+      settings.lastRemoteHeadRefSha = headRefSha;
+      pending.pendingLocalChanges = [];
+      pending.queuedConflicts = [];
+    }
+    pending.skippedLargeFiles = skippedLargeFiles;
+    pending.lastError = null;
+    pending.lastAttemptAt = new Date(this.nowFn()).toISOString();
+    await this.persistState();
+    onProgress?.(100, `Restored ${restoredCount} file(s)`);
+    this.setStatus(configOnly ? this.status : "synced", `Restored ${restoredCount} file(s)`);
+
+    return {
+      restoredCount,
+      skippedLargeFiles,
+      configRestored,
+      revisionId: manifest.revisionId,
+    };
   }
 
   async swapPrimaryAndSecondary(): Promise<void> {

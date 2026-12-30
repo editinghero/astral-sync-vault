@@ -16,7 +16,9 @@ import {
   bytesEqual,
   extractFileFromPack,
   fromBase64,
+  isConfigPath,
   parsePackEntries,
+  shouldIgnoreVaultPath,
   toBase64,
   utf8Decode,
   utf8Encode,
@@ -305,4 +307,91 @@ test("SyncEngine packs medium/small files into encrypted blocks, splits oversize
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test("safe config backup exclusions and full / config-only restore with configDir remapping", async () => {
+  // Safe config files are included ONLY when includeConfigDir=true
+  assert.equal(shouldIgnoreVaultPath(".obsidian/app.json", ".obsidian", false), true);
+  assert.equal(shouldIgnoreVaultPath(".obsidian/app.json", ".obsidian", true), false);
+  assert.equal(shouldIgnoreVaultPath(".obsidian/themes/Dark/theme.css", ".obsidian", true), false);
+  assert.equal(shouldIgnoreVaultPath(".obsidian/plugins/other/main.js", ".obsidian", true), false);
+  assert.equal(isConfigPath(".obsidian/app.json", ".obsidian"), true);
+  assert.equal(isConfigPath("Journal/2026.md", ".obsidian"), false);
+
+  // AstralSync secrets, workspace layouts, vault-path registry, caches, logs, and path traversals are ALWAYS ignored
+  for (const bad of [
+    ".obsidian/plugins/astralsync/data.json",
+    ".obsidian/plugins/astralsync/main.js",
+    ".obsidian/workspace.json",
+    ".obsidian/workspace-mobile.json",
+    ".obsidian/obsidian.json",
+    ".obsidian/cache/foo",
+    ".obsidian/plugins/other/node_modules/x.js",
+    ".obsidian/debug.log",
+    ".obsidian/tmp.tmp",
+    ".DS_Store",
+    "C:/Users/me/vault/note.md",
+    "../escape.md",
+  ]) {
+    assert.equal(shouldIgnoreVaultPath(bad, ".obsidian", true), true, `Expected ignored: ${bad}`);
+  }
+
+  // Device A pushes notes + settings/themes/plugins from custom configDir ".obsidian-src"
+  const remote = new MemorySyncProvider("ConfigRemote");
+  const devA = makeDevice("PC", "dev-a", remote);
+  devA.state.settings.syncVaultConfig = true;
+  const origGetCfgA = devA.engine.getConfigDir;
+  void origGetCfgA;
+  const stA = devA.storage;
+  const lmA = devA.lockManager;
+  const engA = new SyncEngine({
+    storage: stA,
+    lockManager: lmA,
+    getSettings: () => devA.state.settings,
+    getPending: () => devA.state.pending,
+    getBaseManifest: () => devA.state.baseManifest,
+    setBaseManifest: (m) => {
+      devA.state.baseManifest = m;
+    },
+    persistState: async () => undefined,
+    getConfigDir: () => ".obsidian-src",
+  });
+  engA.setProviders(remote, null);
+  await stA.writeBytes("Journal/2026.md", utf8Encode("entry 1"));
+  await stA.writeBytes(".obsidian-src/app.json", utf8Encode('{"vimMode":true}'));
+  await stA.writeBytes(".obsidian-src/themes/MyTheme/theme.css", utf8Encode("body{}"));
+  await stA.writeBytes(".obsidian-src/plugins/other/main.js", utf8Encode("//plugin"));
+  await stA.writeBytes(".obsidian-src/plugins/astralsync/data.json", utf8Encode('{"secret":"nope"}'));
+  await stA.writeBytes(".obsidian-src/workspace.json", utf8Encode('{"lastOpenFiles":[]}'));
+  await stA.writeBytes(".obsidian-src/obsidian.json", utf8Encode('{"vaults":{}}'));
+
+  await engA.initializeOrUnlockSyncKey("cfg-pw");
+  await engA.pushLocal({ manual: true, ignoreCooldown: true });
+  assert.equal(".obsidian-src/plugins/astralsync/data.json" in devA.state.baseManifest.files, false);
+  assert.equal(".obsidian-src/workspace.json" in devA.state.baseManifest.files, false);
+  assert.equal(".obsidian-src/obsidian.json" in devA.state.baseManifest.files, false);
+  assert.equal(".obsidian-src/app.json" in devA.state.baseManifest.files, true);
+
+  // Device B (using default ".obsidian") restores CONFIG ONLY -> leaves local notes untouched and remaps configDir!
+  const devB = makeDevice("Phone", "dev-b", remote);
+  await devB.storage.writeBytes("Local/KeepMe.md", utf8Encode("stay"));
+  await devB.engine.initializeOrUnlockSyncKey("cfg-pw");
+  const cfgOnly = await devB.engine.restoreRemoteVault(undefined, { configOnly: true });
+  assert.equal(cfgOnly.restoredCount, 3);
+  assert.equal(cfgOnly.configRestored, true);
+  assert.equal(await devB.storage.exists("Journal/2026.md"), false);
+  assert.equal(utf8Decode(await devB.storage.readBytes("Local/KeepMe.md")), "stay");
+  assert.equal(utf8Decode(await devB.storage.readBytes(".obsidian/app.json")), '{"vimMode":true}');
+  assert.equal(utf8Decode(await devB.storage.readBytes(".obsidian/themes/MyTheme/theme.css")), "body{}");
+  assert.equal(utf8Decode(await devB.storage.readBytes(".obsidian/plugins/other/main.js")), "//plugin");
+  assert.equal(await devB.storage.exists(".obsidian/plugins/astralsync/data.json"), false);
+  assert.equal(await devB.storage.exists(".obsidian/workspace.json"), false);
+
+  // Device C restores FULL vault -> gets both notes and remapped config!
+  const devC = makeDevice("BackupPC", "dev-c", remote);
+  await devC.engine.initializeOrUnlockSyncKey("cfg-pw");
+  const full = await devC.engine.restoreRemoteVault();
+  assert.equal(full.restoredCount, 4);
+  assert.equal(utf8Decode(await devC.storage.readBytes("Journal/2026.md")), "entry 1");
+  assert.equal(utf8Decode(await devC.storage.readBytes(".obsidian/app.json")), '{"vimMode":true}');
 });

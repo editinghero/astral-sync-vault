@@ -55,6 +55,10 @@ export class AstralSyncSettingTab extends PluginSettingTab {
         return s.idleLockMinutes;
       case "maxEncryptFileMiB":
         return Math.max(1, Math.floor(s.maxEncryptFileMiB ?? 15));
+      case "syncVaultConfig":
+        return s.syncVaultConfig !== false;
+      case "requireMasterPasswordOnOpen":
+        return Boolean(s.requireMasterPasswordOnOpen);
       case "useSamePasswordForLocks":
         return s.useSamePasswordForLocks;
       case "primaryProvider":
@@ -95,6 +99,14 @@ export class AstralSyncSettingTab extends PluginSettingTab {
         break;
       case "maxEncryptFileMiB":
         s.maxEncryptFileMiB = Math.max(1, Math.min(200, Math.floor(Number(value) || 15)));
+        await this.plugin.savePluginState();
+        break;
+      case "syncVaultConfig":
+        s.syncVaultConfig = Boolean(value);
+        await this.plugin.savePluginState();
+        break;
+      case "requireMasterPasswordOnOpen":
+        s.requireMasterPasswordOnOpen = Boolean(value);
         await this.plugin.savePluginState();
         break;
       case "useSamePasswordForLocks":
@@ -215,6 +227,24 @@ export class AstralSyncSettingTab extends PluginSettingTab {
                 this.plugin.openSetupWizard();
               }),
             );
+          },
+        },
+        {
+          name: "Require master password on launch (screen lock)",
+          desc: "Off by default when unlocked. Enable for a launch screen lock even when files are not encrypted on disk. Only tapping Lock encrypts files locally.",
+          control: {
+            type: "toggle",
+            key: "requireMasterPasswordOnOpen",
+            defaultValue: false,
+          },
+        },
+        {
+          name: "Backup Obsidian settings, themes, and plugins",
+          desc: "Includes safe config files, themes, snippets, and other plugins in remote sync (never encrypted locally on disk). Excludes AstralSync data/tokens, workspace layout, caches, and vault paths.",
+          control: {
+            type: "toggle",
+            key: "syncVaultConfig",
+            defaultValue: true,
           },
         },
         {

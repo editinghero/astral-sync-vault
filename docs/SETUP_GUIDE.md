@@ -2,32 +2,28 @@
 
 Step-by-step instructions for connecting GitHub or Google Drive, setting passwords, and recovering files.
 
-## 1. Encryption vs Private Repo Only
+## 1. Use Cases and Limits
 
-A **private repository or private Drive folder already keeps your vault private from the public**. Enable AstralSync encryption and encrypted uploads primarily for **general notes and journals** when you want extra protection against the cloud host reading file contents.
+AstralSync works best for **journaling, small private notes, and multiple smaller vaults**:
 
-Know the trade-offs before enabling encryption on a whole vault:
+- **200-300 MB journal vault (phone + PC):** Notes, photos, and short videos where **each file is under 15 MiB**. Keep your active vault unlocked locally for speed, and use **Push** for encrypted backups. When finishing a year (for example `2025`), create a new vault (`2026`) and tap **Lock** on the older vault before closing it for a long time.
+- **Larger projects (PC / Windows only):** Desktop encrypts and decrypts much faster than Android/iOS. The default **15 MiB per-file limit** still applies unless you raise **Settings > Max file size for encryption (MiB)** (`1-200 MiB`).
 
-- Large files/attachments (videos, big PDFs, archives) and large databases cannot be encrypted safely on mobile (Android/iOS) because Obsidian buffers entire files in WebView memory. AstralSync defaults to a **15 MiB per-file limit** (overridable `1-200 MiB` in **Settings > Max file size for encryption (MiB)** for Desktop). Files over the limit are skipped without canceling the run and listed in a warning box and modal.
-- Forgotten passwords cannot be recovered.
-- Encrypted images and PDFs do not display inside Obsidian's built-in viewer while locked on disk; use **Unlock**, **Remove lock**, or `scripts/offline-decrypt.mjs` to open them.
-- Search, tags, and outgoing links inside locked notes are unavailable while encrypted.
-
-## 2. First Run
+## 2. First Run and Restoring a Detected Vault
 
 Open Obsidian after enabling AstralSync. The 3-step setup wizard runs automatically:
 
 1. **Sync provider**: pick **GitHub**, **Google Drive**, or **Local only**.
-2. **Backup protection**:
-   - **Use encrypted backup**: sets a master password used for encrypted cloud uploads and vault Lock/Unlock.
-   - **Not encrypted**: skips the master password for cloud uploads. You can still lock individual notes, folders, or the vault locally with a password.
-3. **Finish**: shows a progress bar while deriving the master key verifier and saving settings. Setup **never uploads files automatically**. It opens **AstralSync Home** right away so you can tap **Push** or **Lock** manually when ready.
+2. **Backup protection / detected vault**:
+   - If the GitHub repo is **new/empty**, pick **Use encrypted backup** (sets a master password) or **Not encrypted**.
+   - If an **existing encrypted vault is detected**, enter your master password (verified immediately against the remote header) and pick:
+     - **Restore full vault**: downloads notes, attachments, settings, themes, snippets, and other plugins.
+     - **Themes, plugins & settings only**: restores Obsidian config without touching local notes.
+     - **Do not restore**: connects the repo without downloading files yet.
+   - Vault paths, `workspace*.json`, caches, logs, `node_modules/`, and AstralSync's own `plugins/astralsync/` folder are never restored so vaults on different devices stay functional.
+3. **Finish**: shows a live progress bar (key derivation or restore). Setup **never uploads files automatically**. After restoring themes/plugins/settings, reload Obsidian so they take effect.
 
-After setup, launches show the closeable master password page (3 wrong tries, then a 1-minute lockout) when the vault is locked or encrypted backup has a master password, followed by mode selection if enabled:
-
-- **Edit**: normal writing and syncing.
-- **Pull**: check a server backup or changes from another device before editing.
-- **Read-only**: view notes only; editing and network calls are blocked.
+After setup, launches open straight into Obsidian when the vault is **unlocked**. The closeable master password page only appears when the vault is **locked** (or when you enable **Settings > Require master password on launch (screen lock)**). When shown, it supports **Edit**, **Pull**, and **Read-only** modes if startup mode selection is enabled.
 
 ## 3. GitHub Sync
 
@@ -74,7 +70,9 @@ When Google Drive is set as primary in **Edit** mode, it polls roughly every 15 
 ## 5. Manual Locking, Passwords, and Oversized Files
 
 - **All locking and unlocking is manual**: there are no background or idle auto-lock timers.
-- **Vault Lock / Unlock (Home header)**: tap **Lock** at the top of **AstralSync Home** to encrypt every unlocked file (up to the configured limit) on disk with a live progress bar, clear keys from memory, and open the master password page. Custom-locked notes and folders are left untouched under their own passwords.
+- **Vault Lock / Unlock (Home header)**: tap **Lock** at the top of **AstralSync Home** to encrypt notes and attachments (up to the configured limit) on disk with a live progress bar, clear keys from memory, and open the master password page. Obsidian settings, themes, and plugins in `.obsidian/` are **never** encrypted locally so Obsidian keeps working. Custom-locked notes and folders are left untouched under their own passwords.
+- **Optional launch screen lock**: when the vault is unlocked, the master password page stays hidden by default for fast launches. If you still want a launch password prompt without encrypting local files, turn on **Settings > Require master password on launch (screen lock)**.
+- **Full vault config backup**: **Settings > Backup Obsidian settings, themes, and plugins** (on by default) includes safe `.obsidian/` files (`app.json`, appearance, themes, snippets, and other plugins) in remote sync. AstralSync's own folder (`plugins/astralsync/`), `workspace*.json`, `obsidian.json`, caches, logs, and `node_modules/` are always excluded. After setup/restore, later **Push** runs upload only changed files/settings/themes/plugins.
 - **Closeable master password page**: tap **Close** (or press Escape when not decrypting) to dismiss the page while keeping the vault locked. Reopen it anytime from **Unlock** on Home, **Unlock** in the File Explorer strip, or the command palette (**Open master password / Unlock vault**). Entering the master password shows a live progress bar while decrypting vault-locked files back to normal readable files.
 - **Custom passwords**: when locking a note or folder, you can reuse your main password or set a custom password just for that item. Unlocking the vault or a folder does not unlock child items that have their own password.
 - **Attachments and oversized files**: locking encrypts binary attachments raw (`ASENC` without armor) and verifies round-trip decryption before overwriting disk. The default limit is **15 MiB** for mobile (Android/iOS) and low-RAM safety; you can override it (`1-200 MiB`) in **Settings > Max file size for encryption (MiB)** on Desktop. Files above the limit are skipped without canceling Push, Lock, or Unlock, and listed with exact sizes in a warning box on Home (**View all** / **Dismiss**) and a modal. On encrypt/push skips, reduce file size, move/remove the file, or raise the limit on Desktop. On decrypt skips, the file is still encrypted (not corrupted) — decrypt it on Desktop or with `scripts/offline-decrypt.mjs`.

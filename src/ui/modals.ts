@@ -6,7 +6,9 @@ import type {
   RemoteCommitSummary,
   SkippedLargeFile,
   SyncManifest,
+  SyncVaultHeader,
 } from "../types";
+import { unlockSyncVaultHeader, zeroBytes } from "../crypto/envelope";
 import {
   GitHubSyncProvider,
   pollGitHubDeviceToken,
@@ -866,6 +868,7 @@ export interface SetupWizardDeps {
       useSamePasswordForLocks: boolean;
       keepLastNCommits: number;
       remoteExists: boolean;
+      restoreMode: "full" | "config-only" | "none";
     },
     onProgress: (pct: number, step: string) => void,
   ) => Promise<void>;
@@ -893,6 +896,8 @@ export class SetupWizardModal extends Modal {
   private mainPassword = "";
   private encryptedBackup = true;
   private remoteExists = false;
+  private remoteVaultHeader: SyncVaultHeader | null = null;
+  private restoreMode: "full" | "config-only" | "none" = "none";
   private useSamePasswordForLocks = true;
   private keepLastNCommits = 7;
 
@@ -1157,10 +1162,14 @@ export class SetupWizardModal extends Modal {
                 return;
               }
               try {
-                this.remoteExists = Boolean(await tempGh.readVaultHeader());
+                this.remoteVaultHeader = await tempGh.readVaultHeader();
+                this.remoteExists = Boolean(this.remoteVaultHeader);
+                this.restoreMode = this.remoteExists ? "full" : "none";
               } catch {
                 // Empty or brand new repo is valid!
+                this.remoteVaultHeader = null;
                 this.remoteExists = false;
+                this.restoreMode = "none";
               }
             } catch (err) {
               new Notice(
@@ -1221,14 +1230,36 @@ export class SetupWizardModal extends Modal {
         return;
       }
 
-      contentEl.createEl("p", {
-        text: this.remoteExists
-          ? "An encrypted backup already exists. Enter the master password (asked on every launch to decrypt sync; LOCKED notes still stay locked)."
-          : "Set your master password. Asked on every launch to unlock sync backup. Notes marked LOCKED stay locked until tapped.",
-      });
+      if (this.remoteExists) {
+        const detectedBox = contentEl.createDiv({ cls: "astralsync-warning-banner" });
+        detectedBox.setText(
+          `Existing encrypted vault detected in ${this.gh.owner}/${this.gh.repo}. Enter your master password below to verify and choose what to restore (vault paths and workspace files are never restored).`,
+        );
+
+        const restoreRow = contentEl.createDiv({ cls: "astralsync-button-row" });
+        for (const opt of [
+          { id: "full" as const, label: "Restore full vault" },
+          { id: "config-only" as const, label: "Themes, plugins & settings only" },
+          { id: "none" as const, label: "Do not restore" },
+        ]) {
+          const rb = restoreRow.createEl("button", {
+            text: opt.label,
+            cls: this.restoreMode === opt.id ? "mod-cta" : "",
+          });
+          rb.addEventListener("click", () => {
+            this.restoreMode = opt.id;
+            this.renderStep();
+          });
+        }
+      } else {
+        contentEl.createEl("p", {
+          text: "Set your master password for encrypted backup and optional manual vault locking. Setup never uploads files automatically.",
+        });
+      }
 
       const pw1 = contentEl.createEl("input", {
         type: "password",
+        value: this.mainPassword,
         attr: { placeholder: "Master password", style: "width:100%; margin:6px 0;" },
       });
       attachFocusScroll(pw1);
@@ -1237,6 +1268,7 @@ export class SetupWizardModal extends Modal {
       if (!this.remoteExists) {
         pw2 = contentEl.createEl("input", {
           type: "password",
+          value: this.mainPassword,
           attr: { placeholder: "Confirm master password", style: "width:100%; margin:6px 0;" },
         });
         attachFocusScroll(pw2);
@@ -1253,17 +1285,34 @@ export class SetupWizardModal extends Modal {
       });
       const nextBtn = nav.createEl("button", { text: "Next", cls: "mod-cta" });
       nextBtn.addEventListener("click", () => {
-        if (!pw1.value) {
-          new Notice("Password cannot be empty.");
-          return;
-        }
-        if (pw2 && pw1.value !== pw2.value) {
-          new Notice("Passwords do not match.");
-          return;
-        }
-        this.mainPassword = pw1.value;
-        this.step = 3;
-        this.renderStep();
+        void (async () => {
+          if (!pw1.value) {
+            new Notice("Password cannot be empty.");
+            return;
+          }
+          if (pw2 && pw1.value !== pw2.value) {
+            new Notice("Passwords do not match.");
+            return;
+          }
+          if (this.remoteExists && this.remoteVaultHeader) {
+            nextBtn.disabled = true;
+            nextBtn.setText("Verifying...");
+            try {
+              const testDek = await unlockSyncVaultHeader(this.remoteVaultHeader, pw1.value);
+              zeroBytes(testDek);
+            } catch {
+              nextBtn.disabled = false;
+              nextBtn.setText("Next");
+              new Notice("Wrong master password for the detected vault.");
+              return;
+            }
+            nextBtn.disabled = false;
+            nextBtn.setText("Next");
+          }
+          this.mainPassword = pw1.value;
+          this.step = 3;
+          this.renderStep();
+        })();
       });
       return;
     }
@@ -1275,8 +1324,15 @@ export class SetupWizardModal extends Modal {
       text: `Sync: ${this.provider === "github" ? `GitHub (${this.gh.repo})` : this.provider === "gdrive" ? "Google Drive" : "Local only"}`,
     });
     ul.createEl("li", {
-      text: `Backup encryption: ${this.encryptedBackup ? "Encrypted (master password on launch)" : "Not encrypted (no launch password; LOCKED items still work)"}`,
+      text: `Backup encryption: ${this.encryptedBackup ? "Encrypted" : "Not encrypted (manual item locks still work)"}`,
     });
+    if (this.remoteExists) {
+      ul.createEl("li", {
+        text: `Restore: ${this.restoreMode === "full" ? "Full vault (files, settings, themes, plugins)" : this.restoreMode === "config-only" ? "Themes, plugins & settings only" : "None (connect only)"}`,
+      });
+    } else {
+      ul.createEl("li", { text: "Initial upload: Manual (tap Push on Home when ready)" });
+    }
     ul.createEl("li", { text: `Commit history limit: ${this.keepLastNCommits}` });
 
     const progressWrap = contentEl.createDiv({ cls: "astralsync-progress-wrap" });
@@ -1297,12 +1353,15 @@ export class SetupWizardModal extends Modal {
       this.step = 2;
       this.renderStep();
     });
-    const finishBtn = nav.createEl("button", { text: "Finish", cls: "mod-cta" });
+    const finishBtn = nav.createEl("button", {
+      text: this.remoteExists && this.restoreMode !== "none" ? "Restore & Finish" : "Finish",
+      cls: "mod-cta",
+    });
     finishBtn.addEventListener("click", () => {
       void (async () => {
         finishBtn.disabled = true;
         backBtn.disabled = true;
-        setProgress(5, "Starting setup...");
+        setProgress(5, this.remoteExists && this.restoreMode !== "none" ? "Starting restore..." : "Starting setup...");
         try {
           await this.deps.onFinish(
             {
@@ -1315,6 +1374,7 @@ export class SetupWizardModal extends Modal {
               useSamePasswordForLocks: this.useSamePasswordForLocks,
               keepLastNCommits: this.keepLastNCommits,
               remoteExists: this.remoteExists,
+              restoreMode: this.remoteExists ? this.restoreMode : "none",
             },
             setProgress,
           );
@@ -1475,15 +1535,13 @@ export class GuideModal extends Modal {
     contentEl.createEl("h3", { text: "5. Passwords, Push, Pull & Recovery" });
     const tips = contentEl.createEl("ul");
     for (const t of [
-      "All locking, unlocking, encryption, and decryption are manual (no background or idle auto-lock timers). Tap Lock at the top of Home to encrypt the vault, and close or reopen the master password page anytime.",
-      "Initial encrypted uploads group files up to 7 MiB into 7-8 MiB encrypted blocks and split larger files into segments. Later Push runs only encrypt and upload new or changed files.",
-      "Default file size limit is 15 MiB for mobile (Android/iOS) and low-RAM safety. You can override it (1-200 MiB) in Settings on Desktop. Oversized files are skipped with a warning and never uploaded unencrypted.",
-      "Encrypted images/PDFs cannot render in Obsidian's built-in viewer until unlocked, removed, or decrypted via scripts/offline-decrypt.mjs.",
-      "One main password covers cloud sync and vault/default locks; you can still set a custom password per note or folder.",
-      "Forgotten passwords cannot be recovered.",
-      "GitHub uses manual Push (30s cooldown). Pull checks the latest commit by default.",
-      "Commit history limit defaults to 7 (set 0 to keep all commits forever). Use History / Restore commit to recover files from older commits.",
-      "Export a backup (.asexport) regularly. Recovery works offline without Obsidian via scripts/offline-decrypt.mjs (including --extract-pack for ASPK sync blocks).",
+      "Best for journaling, small private notes, and multiple smaller vaults. For large projects, use Windows/PC only because phones take longer to encrypt and decrypt.",
+      "Keeping the vault unlocked locally is fast. Only tapping Lock encrypts notes and attachments on disk (never .obsidian settings, themes, or plugins).",
+      "The master password page appears on launch only when the vault is locked, or if you enable the optional screen-lock toggle in Settings.",
+      "Remote sync backs up notes, attachments, settings, themes, snippets, and other plugins (excluding AstralSync data/tokens, workspace files, caches, and vault paths). First-time Setup can restore the full vault or only themes, plugins, and settings.",
+      "Initial uploads group files up to 7 MiB into 7-8 MiB encrypted blocks and split larger files into segments. Later Push runs upload only new or changed files.",
+      "Default file size limit is 15 MiB for mobile (Android/iOS) and low-RAM safety (overridable 1-200 MiB in Settings on Desktop). Oversized files are skipped with a warning and never uploaded unencrypted.",
+      "Forgotten passwords cannot be recovered. Export .asexport backups regularly and use scripts/offline-decrypt.mjs (including --extract-pack) for offline recovery.",
       "Do not run another sync service (iCloud, Dropbox, Syncthing, Obsidian Sync, Git) on the same vault.",
     ]) {
       tips.createEl("li", { text: t });

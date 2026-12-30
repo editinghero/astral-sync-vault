@@ -136,6 +136,8 @@ function createDefaultState(deviceId: string): PersistedPluginState {
       promptStartupMode: true,
       idleLockMinutes: 0,
       maxEncryptFileMiB: DEFAULT_MAX_ENCRYPT_MIB,
+      syncVaultConfig: true,
+      requireMasterPasswordOnOpen: false,
       vaultLocked: false,
       primaryProvider: "github",
       secondaryProvider: "gdrive",
@@ -436,10 +438,14 @@ export default class AstralSyncPlugin extends Plugin {
 
   private launchStartupOverlay(): void {
     const vaultLocked = this.isVaultLocked();
+    const hasVerifier =
+      Boolean(this.state.settings.bootGateHeader) ||
+      Object.values(this.lockManager.getScopes()).some((s) => s.scopeType === "vault");
+    // Only show the master password page when the vault is locked OR when the user
+    // explicitly enabled the optional screen-lock setting.
     const requirePassword =
       vaultLocked ||
-      (this.state.settings.encryptedBackup !== false &&
-        Boolean(this.state.settings.bootGateHeader));
+      (Boolean(this.state.settings.requireMasterPasswordOnOpen) && hasVerifier);
     const showModeStep = this.state.settings.promptStartupMode;
     if (!requirePassword && !showModeStep) {
       this.applyStartupMode("edit");
@@ -677,19 +683,60 @@ export default class AstralSyncPlugin extends Plugin {
         this.rebuildProviders();
         this.sessionMainPassword = res.encryptedBackup ? res.mainPassword : "";
 
-        // Never auto-upload during setup! Save settings and master key verifier only;
-        // user triggers Push / Lock manually from Home whenever ready.
+        // Never auto-upload during setup! Only restore if the user explicitly chose
+        // to restore a detected remote vault; otherwise save settings and open Home.
         if (res.encryptedBackup && res.mainPassword) {
-          onProgress(35, "Deriving master key (Argon2id)...");
+          onProgress(15, "Deriving master key (Argon2id)...");
           this.state.settings.bootGateHeader = await createBootGateHeader(
             res.mainPassword,
             s.kdf.opsLimit,
             s.kdf.memLimit,
           );
+          if (res.provider === "github" && res.remoteExists && res.restoreMode !== "none") {
+            onProgress(25, "Unlocking detected vault...");
+            await this.syncEngine.initializeOrUnlockSyncKey(res.mainPassword);
+            const restoreRes = await this.syncEngine.restoreRemoteVault(
+              (pct, step) => onProgress(25 + Math.round(pct * 0.7), step),
+              { configOnly: res.restoreMode === "config-only" },
+            );
+            s.setupCompleted = true;
+            await this.savePluginState();
+            onProgress(100, "Restore complete.");
+            this.explorerMask.update();
+            await this.openDashboard();
+            new Notice(
+              restoreRes.configRestored
+                ? `Restored ${restoreRes.restoredCount} file(s) (including settings/themes/plugins). Reload Obsidian to apply themes/plugins.`
+                : `Restored ${restoreRes.restoredCount} file(s).`,
+              8000,
+            );
+            if (restoreRes.skippedLargeFiles.length > 0) {
+              this.openSkippedFilesModal();
+            }
+            return;
+          }
           onProgress(75, "Saving setup...");
         } else {
           this.state.settings.bootGateHeader = null;
           this.syncEngine.clearSyncKey();
+          if (res.provider === "github" && res.remoteExists && res.restoreMode !== "none") {
+            const restoreRes = await this.syncEngine.restoreRemoteVault(
+              (pct, step) => onProgress(20 + Math.round(pct * 0.75), step),
+              { configOnly: res.restoreMode === "config-only" },
+            );
+            s.setupCompleted = true;
+            await this.savePluginState();
+            onProgress(100, "Restore complete.");
+            this.explorerMask.update();
+            await this.openDashboard();
+            new Notice(
+              restoreRes.configRestored
+                ? `Restored ${restoreRes.restoredCount} file(s) (including settings/themes/plugins). Reload Obsidian to apply themes/plugins.`
+                : `Restored ${restoreRes.restoredCount} file(s).`,
+              8000,
+            );
+            return;
+          }
           onProgress(75, "Saving setup...");
         }
 

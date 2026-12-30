@@ -26,11 +26,41 @@ export class ObsidianVaultStorage implements VaultStorage {
     }
   }
 
-  async listVaultFiles(): Promise<string[]> {
-    return this.app.vault
+  private async listDirRecursive(dirPath: string, out: string[]): Promise<void> {
+    const exists = await this.app.vault.adapter.exists(dirPath);
+    if (!exists) return;
+    let listed: { files: string[]; folders: string[] };
+    try {
+      listed = await this.app.vault.adapter.list(dirPath);
+    } catch {
+      return;
+    }
+    for (const f of listed.files) {
+      out.push(normalizeVaultPath(f));
+    }
+    for (const sub of listed.folders) {
+      const normSub = normalizeVaultPath(sub);
+      // Skip volatile/self/dependency directories inside configDir to avoid huge or unsafe uploads.
+      const base = normSub.split("/").pop() ?? "";
+      if (base === "cache" || base === "node_modules" || base === ".git") continue;
+      if (normSub.endsWith("/plugins/astralsync")) continue;
+      await this.listDirRecursive(normSub, out);
+    }
+  }
+
+  async listVaultFiles(opts?: { includeConfigDir?: boolean }): Promise<string[]> {
+    const base = this.app.vault
       .getFiles()
-      .map((f) => normalizeVaultPath(f.path))
-      .sort();
+      .map((f) => normalizeVaultPath(f.path));
+    if (!opts?.includeConfigDir) {
+      return base.sort();
+    }
+    const cfgDir = this.pluginDataDir.replace(/\/plugins\/astralsync$/, "");
+    const extra: string[] = [];
+    if (cfgDir) {
+      await this.listDirRecursive(cfgDir, extra);
+    }
+    return Array.from(new Set([...base, ...extra])).sort();
   }
 
   async exists(logicalPath: string): Promise<boolean> {

@@ -110,6 +110,7 @@ export interface SyncManifest {
   deviceId: string;
   deviceName: string;
   syncedAt: string; // display-only ISO-8601 UTC timestamp
+  configDir?: string; // vault config folder name (e.g. ".obsidian") so restores remap safely without OS paths
   files: Record<string, SyncFileEntry>;
   keyring: Record<string, LockScopeRecord>;
 }
@@ -241,6 +242,8 @@ export interface AstralSyncSettings {
   promptStartupMode: boolean;
   idleLockMinutes: number;
   maxEncryptFileMiB?: number; // default 15 MiB for mobile (Android/iOS) & low-RAM safety
+  syncVaultConfig?: boolean; // default true: include Obsidian settings, themes, snippets, and other plugins in sync
+  requireMasterPasswordOnOpen?: boolean; // default false: optional screen lock even when files are unlocked on disk
   vaultLocked?: boolean;
   primaryProvider: "github" | "gdrive" | "none";
   secondaryProvider: "github" | "gdrive" | "none";
