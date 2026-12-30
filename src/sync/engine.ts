@@ -78,6 +78,7 @@ export interface PushResult {
   revisionId: string | null;
   uploadedBlobCount: number;
   secondaryBackedUp: boolean;
+  secondaryError?: string;
   skippedLargeFiles: SkippedLargeFile[];
   reason?: string;
 }
@@ -1413,23 +1414,48 @@ export class SyncEngine {
         !keyringChanged &&
         basePaths.length === nextPaths.length
       ) {
+        let secondaryBackedUp = false;
+        let secondaryError: string | undefined;
+        if (
+          !opts?.skipBackupToSecondary &&
+          this.secondaryProvider &&
+          this.secondaryProvider.isConfigured() &&
+          !this.isSameRemoteProvider(provider, this.secondaryProvider)
+        ) {
+          onProgress?.(92, `Backing up to ${this.secondaryProvider.displayName}...`);
+          try {
+            secondaryBackedUp = await this.backupToSecondary(baseManifest, localFiles, {
+              onlyIfOutOfSync: true,
+            });
+          } catch (secErr) {
+            secondaryError = secErr instanceof Error ? secErr.message : String(secErr);
+          }
+        }
         pending.pendingLocalChanges = [];
         pending.skippedLargeFiles = skippedLargeFiles;
-        pending.lastError = null;
+        pending.lastError = secondaryError ? `Secondary backup failed: ${secondaryError}` : null;
         pending.lastAttemptAt = new Date(this.nowFn()).toISOString();
         await this.persistState();
-        onProgress?.(100, "Already up to date (0 files changed)");
+        onProgress?.(
+          100,
+          secondaryBackedUp
+            ? "Already up to date (secondary backed up)"
+            : "Already up to date (0 files changed)",
+        );
         this.setStatus(
           pending.queuedConflicts.length > 0 ? "conflict" : "synced",
-          "Already up to date",
+          secondaryError ? "Primary up to date (secondary failed)" : "Already up to date",
         );
         return {
           pushed: true,
           revisionId: baseManifest.revisionId,
           uploadedBlobCount: 0,
-          secondaryBackedUp: false,
+          secondaryBackedUp,
+          ...(secondaryError ? { secondaryError } : {}),
           skippedLargeFiles,
-          reason: "Already up to date (no changed files).",
+          reason: secondaryBackedUp
+            ? "Already up to date on primary; backed up to secondary."
+            : "Already up to date (no changed files).",
         };
       }
 
@@ -1479,13 +1505,21 @@ export class SyncEngine {
       await this.persistState();
 
       let secondaryBackedUp = false;
+      let secondaryError: string | undefined;
       if (
         !opts?.skipBackupToSecondary &&
         this.secondaryProvider &&
-        this.secondaryProvider.isConfigured()
+        this.secondaryProvider.isConfigured() &&
+        !this.isSameRemoteProvider(provider, this.secondaryProvider)
       ) {
-        onProgress?.(92, "Backing up to secondary...");
-        secondaryBackedUp = await this.backupToSecondary(manifest, localFiles);
+        onProgress?.(92, `Backing up to ${this.secondaryProvider.displayName}...`);
+        try {
+          secondaryBackedUp = await this.backupToSecondary(manifest, localFiles);
+        } catch (secErr) {
+          secondaryError = secErr instanceof Error ? secErr.message : String(secErr);
+          pending.lastError = `Secondary backup failed: ${secondaryError}`;
+          await this.persistState();
+        }
       }
 
       if (
@@ -1508,13 +1542,16 @@ export class SyncEngine {
       onProgress?.(100, `Done (${Object.keys(newBlobs).length} uploaded)`);
       this.setStatus(
         pending.queuedConflicts.length > 0 ? "conflict" : "synced",
-        `Synced revision ${revisionId.slice(0, 8)}`,
+        secondaryError
+          ? `Synced ${revisionId.slice(0, 8)} (secondary failed)`
+          : `Synced revision ${revisionId.slice(0, 8)}`,
       );
       return {
         pushed: true,
         revisionId,
         uploadedBlobCount: Object.keys(newBlobs).length,
         secondaryBackedUp,
+        ...(secondaryError ? { secondaryError } : {}),
         skippedLargeFiles,
       };
     } catch (err) {
@@ -1533,12 +1570,19 @@ export class SyncEngine {
    * One-way backup to the secondary provider (encrypted or unencrypted, matching primary mode).
    * Never reads remote diffs to alter local files.
    */
+  private isSameRemoteProvider(a: SyncProvider | null, b: SyncProvider | null): boolean {
+    if (!a || !b) return false;
+    if (a === b) return true;
+    return a.id !== "memory" && a.id === b.id;
+  }
+
   async backupToSecondary(
     manifest: SyncManifest,
     localFiles: Record<string, LocalFileSnapshot>,
+    opts?: { onlyIfOutOfSync?: boolean },
   ): Promise<boolean> {
     const sec = this.secondaryProvider;
-    if (!sec || !sec.isConfigured()) {
+    if (!sec || !sec.isConfigured() || this.isSameRemoteProvider(this.primaryProvider, sec)) {
       return false;
     }
     const encryptedSync = this.isEncryptedSync();
@@ -1546,6 +1590,19 @@ export class SyncEngine {
       return false;
     }
     const head = await sec.getRemoteHead();
+    if (opts?.onlyIfOutOfSync && head.exists) {
+      try {
+        const secManifestBytes = await sec.readLatestManifest();
+        if (secManifestBytes) {
+          const secManifest = await this.decryptManifestBytes(secManifestBytes);
+          if (secManifest.revisionId === manifest.revisionId) {
+            return false;
+          }
+        }
+      } catch {
+        // Proceed to overwrite/repair secondary if its manifest cannot be read/decrypted.
+      }
+    }
     const existingHeader = encryptedSync && head.exists ? await sec.readVaultHeader() : null;
     const newBlobs: Record<string, Uint8Array> = {};
     const retainedObjectIds = new Set<string>();

@@ -7,7 +7,7 @@ import type {
   RemoteHeadInfo,
   SyncVaultHeader,
 } from "../../types";
-import { concatBytes, toBase64, toHex, utf8Decode, utf8Encode } from "../../crypto/encoding";
+import { toBase64, utf8Decode, utf8Encode } from "../../crypto/encoding";
 import { randomBytes } from "../../crypto/envelope";
 import { computeBackoffMs, getHeader, parseRateLimitHeaders } from "../http";
 import {
@@ -24,8 +24,28 @@ const DRIVE_API = "https://www.googleapis.com/drive/v3";
 const DRIVE_UPLOAD_API = "https://www.googleapis.com/upload/drive/v3";
 const GOOGLE_AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth";
 const GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token";
-const RESUMABLE_UPLOAD_THRESHOLD = 4 * 1024 * 1024; // Google Drive multipart limit is ~5 MB
 export const GOOGLE_DRIVE_FILE_SCOPE = "https://www.googleapis.com/auth/drive.file";
+
+function formatDriveErrorBody(text: string): string {
+  const trimmed = (text ?? "").trim().replace(/\s+/g, " ");
+  return trimmed ? `: ${trimmed.slice(0, 300)}` : "";
+}
+
+export function extractGoogleAuthCode(input: string): string {
+  const trimmed = input.trim();
+  if (!trimmed) return "";
+  if (trimmed.includes("code=")) {
+    try {
+      const parsed = new URL(trimmed);
+      return parsed.searchParams.get("code") ?? trimmed;
+    } catch {
+      const q = trimmed.startsWith("?") ? trimmed.slice(1) : trimmed;
+      const params = new URLSearchParams(q);
+      return params.get("code") ?? trimmed;
+    }
+  }
+  return trimmed;
+}
 
 function toBase64Url(bytes: Uint8Array): string {
   return toBase64(bytes).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
@@ -270,7 +290,10 @@ export class GoogleDriveSyncProvider implements SyncProvider {
           return s.rootFolderId;
         }
       } else if (checkResp.status !== 404) {
-        throw new NetworkError(`Failed checking Drive folder (HTTP ${checkResp.status})`);
+        throw new NetworkError(
+          `Failed checking Drive folder (HTTP ${checkResp.status})${formatDriveErrorBody(checkResp.text)}`,
+          checkResp.status,
+        );
       }
       s.rootFolderId = "";
       this.fileIdCache.clear();
@@ -290,7 +313,10 @@ export class GoogleDriveSyncProvider implements SyncProvider {
       }),
     });
     if (createResp.status < 200 || createResp.status >= 300) {
-      throw new NetworkError(`Failed to create Drive root folder (HTTP ${createResp.status})`);
+      throw new NetworkError(
+        `Failed to create Drive root folder (HTTP ${createResp.status})${formatDriveErrorBody(createResp.text)}`,
+        createResp.status,
+      );
     }
     const created = JSON.parse(createResp.text) as { id: string };
     s.rootFolderId = created.id;
@@ -311,7 +337,10 @@ export class GoogleDriveSyncProvider implements SyncProvider {
     const url = `${DRIVE_API}/files?q=${encodeURIComponent(q)}&fields=files(id,name,md5Checksum,version)&pageSize=5`;
     const resp = await this.request(url, "GET");
     if (resp.status < 200 || resp.status >= 300) {
-      throw new NetworkError(`Drive search failed for ${name} (HTTP ${resp.status})`);
+      throw new NetworkError(
+        `Drive search failed for ${name} (HTTP ${resp.status})${formatDriveErrorBody(resp.text)}`,
+        resp.status,
+      );
     }
     const data = JSON.parse(resp.text) as {
       files: Array<{ id: string; md5Checksum?: string; version?: string }>;
@@ -322,7 +351,10 @@ export class GoogleDriveSyncProvider implements SyncProvider {
   private async downloadFileById(fileId: string): Promise<Uint8Array> {
     const resp = await this.request(`${DRIVE_API}/files/${encodeURIComponent(fileId)}?alt=media`, "GET");
     if (resp.status < 200 || resp.status >= 300) {
-      throw new NetworkError(`Drive download failed (HTTP ${resp.status})`, resp.status);
+      throw new NetworkError(
+        `Drive download failed (HTTP ${resp.status})${formatDriveErrorBody(resp.text)}`,
+        resp.status,
+      );
     }
     return new Uint8Array(resp.arrayBuffer);
   }
@@ -354,6 +386,7 @@ export class GoogleDriveSyncProvider implements SyncProvider {
     mimeType: string,
     rootId: string,
     existingId?: string,
+    didRetryParent = false,
   ): Promise<{ id: string; version: string }> {
     const metadata = existingId
       ? { name: flatName }
@@ -370,9 +403,19 @@ export class GoogleDriveSyncProvider implements SyncProvider {
       },
       body: JSON.stringify(metadata),
     });
+    if (
+      initResp.status === 404 &&
+      !existingId &&
+      !didRetryParent &&
+      this.getSettings().rootFolderId
+    ) {
+      // Cached parent folder may have been deleted remotely; refresh once and retry.
+      const freshRootId = await this.ensureRootFolder(true);
+      return this.upsertResumableFile(flatName, bytes, mimeType, freshRootId, undefined, true);
+    }
     if (initResp.status < 200 || initResp.status >= 300) {
       throw new NetworkError(
-        `Drive resumable upload init failed for ${flatName} (HTTP ${initResp.status})`,
+        `Drive resumable upload init failed for ${flatName} (HTTP ${initResp.status})${formatDriveErrorBody(initResp.text)}`,
         initResp.status,
       );
     }
@@ -388,73 +431,36 @@ export class GoogleDriveSyncProvider implements SyncProvider {
     });
     if (putResp.status < 200 || putResp.status >= 300) {
       throw new NetworkError(
-        `Drive resumable upload failed for ${flatName} (HTTP ${putResp.status})`,
+        `Drive resumable upload failed for ${flatName} (HTTP ${putResp.status})${formatDriveErrorBody(putResp.text)}`,
         putResp.status,
       );
     }
-    const parsed = JSON.parse(putResp.text) as { id: string; version?: string };
+    let parsed: { id?: string; version?: string };
+    try {
+      parsed = JSON.parse(putResp.text) as { id?: string; version?: string };
+    } catch {
+      throw new NetworkError(`Drive upload returned invalid JSON for ${flatName}.`);
+    }
+    if (!parsed.id) {
+      throw new NetworkError(`Drive upload response missing file id for ${flatName}.`);
+    }
     this.fileIdCache.set(flatName, parsed.id);
     return { id: parsed.id, version: parsed.version ?? parsed.id };
   }
 
-  private async upsertMultipartFile(
+  /**
+   * Uses Google Drive's resumable upload endpoint for all files (small and large).
+   * Unlike multipart/related, resumable uploads avoid boundary-formatting issues
+   * across Obsidian Desktop (Electron) and Mobile (Android/iOS) requestUrl stacks.
+   */
+  private async upsertFile(
     flatName: string,
     bytes: Uint8Array,
     mimeType: string,
     existingId?: string,
   ): Promise<{ id: string; version: string }> {
     const rootId = await this.ensureRootFolder();
-    if (bytes.byteLength > RESUMABLE_UPLOAD_THRESHOLD) {
-      return this.upsertResumableFile(flatName, bytes, mimeType, rootId, existingId);
-    }
-    const boundary = `astralsync_${toHex(await randomBytes(12))}`;
-    const metadata = existingId
-      ? { name: flatName }
-      : { name: flatName, parents: [rootId] };
-    const preamble = utf8Encode(
-      `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${JSON.stringify(metadata)}\r\n--${boundary}\r\nContent-Type: ${mimeType}\r\n\r\n`,
-    );
-    const epilogue = utf8Encode(`\r\n--${boundary}--`);
-    const body = concatBytes(preamble, bytes, epilogue);
-
-    const url = existingId
-      ? `${DRIVE_UPLOAD_API}/files/${encodeURIComponent(existingId)}?uploadType=multipart&fields=id,version`
-      : `${DRIVE_UPLOAD_API}/files?uploadType=multipart&fields=id,version`;
-    const method = existingId ? "PATCH" : "POST";
-    const resp = await this.request(url, method, {
-      headers: { "Content-Type": `multipart/related; boundary=${boundary}` },
-      body,
-    });
-    if (resp.status === 404 && !existingId && this.getSettings().rootFolderId) {
-      // Cached parent folder may have been deleted remotely; refresh once and retry.
-      const freshRootId = await this.ensureRootFolder(true);
-      const retryMeta = { name: flatName, parents: [freshRootId] };
-      const retryPreamble = utf8Encode(
-        `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${JSON.stringify(retryMeta)}\r\n--${boundary}\r\nContent-Type: ${mimeType}\r\n\r\n`,
-      );
-      const retryResp = await this.request(url, method, {
-        headers: { "Content-Type": `multipart/related; boundary=${boundary}` },
-        body: concatBytes(retryPreamble, bytes, epilogue),
-      });
-      if (retryResp.status < 200 || retryResp.status >= 300) {
-        throw new NetworkError(
-          `Drive upload failed for ${flatName} (HTTP ${retryResp.status})`,
-          retryResp.status,
-        );
-      }
-      const retryParsed = JSON.parse(retryResp.text) as { id: string; version?: string };
-      this.fileIdCache.set(flatName, retryParsed.id);
-      return { id: retryParsed.id, version: retryParsed.version ?? retryParsed.id };
-    }
-    if (resp.status < 200 || resp.status >= 300) {
-      throw new NetworkError(
-        `Drive upload failed for ${flatName} (HTTP ${resp.status})`,
-        resp.status,
-      );
-    }
-    const parsed = JSON.parse(resp.text) as { id: string; version?: string };
-    this.fileIdCache.set(flatName, parsed.id);
-    return { id: parsed.id, version: parsed.version ?? parsed.id };
+    return this.upsertResumableFile(flatName, bytes, mimeType, rootId, existingId);
   }
 
   /**
@@ -471,7 +477,10 @@ export class GoogleDriveSyncProvider implements SyncProvider {
     if (!token) {
       const startResp = await this.request(`${DRIVE_API}/changes/startPageToken`, "GET");
       if (startResp.status < 200 || startResp.status >= 300) {
-        throw new NetworkError(`Drive startPageToken failed (HTTP ${startResp.status})`);
+        throw new NetworkError(
+          `Drive startPageToken failed (HTTP ${startResp.status})${formatDriveErrorBody(startResp.text)}`,
+          startResp.status,
+        );
       }
       const data = JSON.parse(startResp.text) as { startPageToken: string };
       s.startPageToken = data.startPageToken;
@@ -493,7 +502,10 @@ export class GoogleDriveSyncProvider implements SyncProvider {
         return this.getChanges();
       }
       if (resp.status < 200 || resp.status >= 300) {
-        throw new NetworkError(`Drive changes.list failed (HTTP ${resp.status})`);
+        throw new NetworkError(
+          `Drive changes.list failed (HTTP ${resp.status})${formatDriveErrorBody(resp.text)}`,
+          resp.status,
+        );
       }
       const page = JSON.parse(resp.text) as {
         nextPageToken?: string;
@@ -579,7 +591,7 @@ export class GoogleDriveSyncProvider implements SyncProvider {
 
     if (payload.vaultHeader) {
       const existing = await this.findByName("astralsync.vault.json", rootId, false);
-      await this.upsertMultipartFile(
+      await this.upsertFile(
         "astralsync.vault.json",
         utf8Encode(JSON.stringify(payload.vaultHeader, null, 2)),
         "application/json",
@@ -593,7 +605,7 @@ export class GoogleDriveSyncProvider implements SyncProvider {
       const flat = this.toDriveName(remoteObjectId);
       const activeRoot = await this.ensureRootFolder();
       const existing = await this.findByName(flat, activeRoot, false);
-      await this.upsertMultipartFile(
+      await this.upsertFile(
         flat,
         bytes,
         "application/octet-stream",
@@ -604,7 +616,7 @@ export class GoogleDriveSyncProvider implements SyncProvider {
 
     const activeRoot = await this.ensureRootFolder();
     const existingManifest = await this.findByName("meta_latest.asm", activeRoot, false);
-    const updated = await this.upsertMultipartFile(
+    const updated = await this.upsertFile(
       "meta_latest.asm",
       payload.manifestBytes,
       "application/octet-stream",

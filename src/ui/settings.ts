@@ -11,26 +11,11 @@ import {
   GoogleDriveSyncProvider,
   buildGoogleOAuthUrl,
   exchangeGoogleOAuthCode,
+  extractGoogleAuthCode,
   generatePkcePair,
 } from "../sync/providers/gdrive";
 import { GitHubSyncProvider } from "../sync/providers/github";
 import { GitHubDeviceLoginModal, WarningsModal } from "./modals";
-
-function extractAuthCode(input: string): string {
-  const trimmed = input.trim();
-  if (!trimmed) return "";
-  if (trimmed.includes("code=")) {
-    try {
-      const parsed = new URL(trimmed);
-      return parsed.searchParams.get("code") ?? trimmed;
-    } catch {
-      const q = trimmed.startsWith("?") ? trimmed.slice(1) : trimmed;
-      const params = new URLSearchParams(q);
-      return params.get("code") ?? trimmed;
-    }
-  }
-  return trimmed;
-}
 
 export class AstralSyncSettingTab extends PluginSettingTab {
   private readonly plugin: AstralSyncPlugin;
@@ -115,16 +100,28 @@ export class AstralSyncSettingTab extends PluginSettingTab {
         break;
       case "primaryProvider":
         s.primaryProvider = value as "github" | "gdrive" | "none";
+        if (s.secondaryProvider !== "none" && s.secondaryProvider === s.primaryProvider) {
+          s.secondaryProvider = "none";
+          new Notice("Backup provider matched primary provider and was set to None.");
+        }
+        await this.plugin.savePluginState();
+        this.plugin.rebuildProviders();
+        this.plugin.restartAutoDriveTimer();
+        this.update();
+        break;
+      case "secondaryProvider": {
+        const picked = value as "github" | "gdrive" | "none";
+        if (picked !== "none" && picked === s.primaryProvider) {
+          new Notice("Backup provider must be different from the primary provider.");
+          s.secondaryProvider = "none";
+        } else {
+          s.secondaryProvider = picked;
+        }
         await this.plugin.savePluginState();
         this.plugin.rebuildProviders();
         this.update();
         break;
-      case "secondaryProvider":
-        s.secondaryProvider = value as "github" | "gdrive" | "none";
-        await this.plugin.savePluginState();
-        this.plugin.rebuildProviders();
-        this.update();
-        break;
+      }
       case "github.authMethod":
         s.github.authMethod = value as "pat" | "device-flow";
         await this.plugin.savePluginState();
@@ -301,6 +298,7 @@ export class AstralSyncSettingTab extends PluginSettingTab {
         },
         {
           name: "Backup provider (optional, one-way)",
+          desc: "Defaults to None. Pushes a one-way copy after each primary Push/Sync (must differ from primary).",
           control: {
             type: "dropdown",
             key: "secondaryProvider",
@@ -580,7 +578,7 @@ export class AstralSyncSettingTab extends PluginSettingTab {
                   .setCta()
                   .onClick(async () => {
                     try {
-                      const code = extractAuthCode(this.gdriveAuthCode);
+                      const code = extractGoogleAuthCode(this.gdriveAuthCode);
                       if (!code || !this.pkceVerifier) {
                         new Notice("Tap Get login URL first.");
                         return;

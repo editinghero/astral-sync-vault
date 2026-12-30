@@ -11,13 +11,16 @@ import {
   LeaseConflictError,
   LockManager,
   MAX_SAFE_ENCRYPT_BYTES,
+  MemorySyncProvider,
   SyncEngine,
   buildGoogleOAuthUrl,
   bytesEqual,
   createEncryptedExportArchive,
+  createObsidianHttpClient,
   detectLockStateFromBytes,
   exchangeGoogleOAuthCode,
   extractEncryptedExportArchive,
+  extractGoogleAuthCode,
   generatePkcePair,
   shouldIgnoreVaultPath,
   utf8Decode,
@@ -195,6 +198,9 @@ function makeDriveMockServer() {
       const meta = JSON.parse(String(req.body));
       const m = /\/files\/([^?]+)/.exec(req.url);
       const existingId = m ? decodeURIComponent(m[1]) : undefined;
+      if (!existingId && meta.parents?.[0] && meta.parents[0] !== "root" && !store.has(meta.parents[0])) {
+        return { status: 404, headers: {}, text: "parent not found", arrayBuffer: new ArrayBuffer(0) };
+      }
       const loc = `https://upload.example/session/${idSeq++}`;
       resumableSessions.set(loc, { meta, existingId });
       return {
@@ -799,19 +805,21 @@ test("multi-chunk binary attachment locking, offline-decrypt CLI, binary merge p
   const decSecretU2 = await lmU2.unlockEnvelopeWithPassword("notes/secret.md", secretRawU2, "item-only-pw");
   assert.equal(utf8Decode(decSecretU2.plaintext), "SECRET_DRIVE_LOCKED");
 
-  // Unencrypted secondary backup to Drive works when primary is GitHub/Memory!
-  const priMem = makeDriveMockServer();
+  // Unencrypted secondary backup: Memory/GitHub -> Google Drive, reverse Google Drive -> Memory/GitHub,
+  // same-provider guard, catch-up when primary is unchanged, and non-fatal secondary error handling.
+  const priMem = new MemorySyncProvider("PrimaryMem");
   const secSrv = makeDriveMockServer();
-  const priGd = new GoogleDriveSyncProvider(() => ({ ...unencGdCfg, rootFolderId: "" }), async () => undefined, priMem.http);
   const secGd = new GoogleDriveSyncProvider(() => ({ ...unencGdCfg, rootFolderId: "" }), async () => undefined, secSrv.http);
   const stSec = makeMemoryStorage();
   await stSec.writeBytes("notes/mirror.md", utf8Encode("MIRROR_UNENC"));
   let baseSec = null;
+  const settingsSec = makeSettings("ds1", "PC", unencGdCfg, false);
+  const pendingSec = makePending();
   const engSec = new SyncEngine({
     storage: stSec,
     lockManager: new LockManager(),
-    getSettings: () => makeSettings("ds1", "PC", unencGdCfg, false),
-    getPending: () => makePending(),
+    getSettings: () => settingsSec,
+    getPending: () => pendingSec,
     getBaseManifest: () => baseSec,
     setBaseManifest: (m) => {
       baseSec = m;
@@ -819,9 +827,129 @@ test("multi-chunk binary attachment locking, offline-decrypt CLI, binary merge p
     persistState: async () => undefined,
     getConfigDir: () => ".obsidian",
   });
-  engSec.setProviders(priGd, secGd);
+  engSec.setProviders(priMem, secGd);
   const pushSec = await engSec.pushLocal({ manual: true });
   assert.equal(pushSec.secondaryBackedUp, true);
+  assert.equal(pushSec.secondaryError, undefined);
   assert.equal(secSrv.listNamesInFolder().includes("meta_latest.asm"), true);
   assert.equal(secSrv.listNamesInFolder().includes("astralsync.vault.json"), false);
+  // Zero multipart/related uploads should be used anywhere across Drive requests.
+  assert.equal(server.requests.some((r) => r.url.includes("uploadType=multipart")), false);
+  assert.equal(secSrv.requests.some((r) => r.url.includes("uploadType=multipart")), false);
+
+  // Catch-up: attaching a fresh empty secondary when primary is already up to date still backs it up once.
+  const freshSecSrv = makeDriveMockServer();
+  const freshSecGd = new GoogleDriveSyncProvider(
+    () => ({ ...unencGdCfg, rootFolderId: "" }),
+    async () => undefined,
+    freshSecSrv.http,
+  );
+  engSec.setProviders(priMem, freshSecGd);
+  const catchUpPush = await engSec.pushLocal({ manual: true });
+  assert.equal(catchUpPush.pushed, true);
+  assert.equal(catchUpPush.uploadedBlobCount, 0);
+  assert.equal(catchUpPush.secondaryBackedUp, true);
+  assert.equal(freshSecSrv.listNamesInFolder().includes("meta_latest.asm"), true);
+  // Calling push again when both already match skips redundant secondary upload.
+  const noopPush = await engSec.pushLocal({ manual: true });
+  assert.equal(noopPush.secondaryBackedUp, false);
+
+  // Reverse direction: Google Drive primary -> Memory secondary.
+  const revPriSrv = makeDriveMockServer();
+  const revPriGd = new GoogleDriveSyncProvider(
+    () => ({ ...unencGdCfg, rootFolderId: "" }),
+    async () => undefined,
+    revPriSrv.http,
+  );
+  const revSecMem = new MemorySyncProvider("SecondaryMem");
+  const stRev = makeMemoryStorage();
+  await stRev.writeBytes("notes/rev.md", utf8Encode("REV_MIRROR"));
+  let baseRev = null;
+  const engRev = new SyncEngine({
+    storage: stRev,
+    lockManager: new LockManager(),
+    getSettings: () => makeSettings("ds2", "Phone", unencGdCfg, false),
+    getPending: () => makePending(),
+    getBaseManifest: () => baseRev,
+    setBaseManifest: (m) => {
+      baseRev = m;
+    },
+    persistState: async () => undefined,
+    getConfigDir: () => ".obsidian",
+  });
+  engRev.setProviders(revPriGd, revSecMem);
+  const pushRev = await engRev.pushLocal({ manual: true });
+  assert.equal(pushRev.pushed, true);
+  assert.equal(pushRev.secondaryBackedUp, true);
+  assert.equal((await revSecMem.getRemoteHead()).exists, true);
+
+  // Same-provider guard: two Google Drive providers refuse duplicate secondary commit.
+  const dupGd = new GoogleDriveSyncProvider(
+    () => ({ ...unencGdCfg, rootFolderId: "" }),
+    async () => undefined,
+    secSrv.http,
+  );
+  engRev.setProviders(revPriGd, dupGd);
+  assert.equal(await engRev.backupToSecondary(baseRev, {}), false);
+
+  // Failing secondary backup does not fail primary push; reports secondaryError instead.
+  const failingSec = new GoogleDriveSyncProvider(
+    () => ({ ...unencGdCfg, rootFolderId: "" }),
+    async () => undefined,
+    async () => ({
+      status: 403,
+      headers: {},
+      text: JSON.stringify({ error: { message: "Insufficient permissions" } }),
+      arrayBuffer: new ArrayBuffer(0),
+    }),
+  );
+  const pendingFail = makePending();
+  let baseFail = null;
+  const stFail = makeMemoryStorage();
+  await stFail.writeBytes("notes/fail-sec.md", utf8Encode("PRIMARY_OK"));
+  const engFail = new SyncEngine({
+    storage: stFail,
+    lockManager: new LockManager(),
+    getSettings: () => makeSettings("ds3", "Phone", unencGdCfg, false),
+    getPending: () => pendingFail,
+    getBaseManifest: () => baseFail,
+    setBaseManifest: (m) => {
+      baseFail = m;
+    },
+    persistState: async () => undefined,
+    getConfigDir: () => ".obsidian",
+  });
+  engFail.setProviders(new MemorySyncProvider("PriOK"), failingSec);
+  const failPush = await engFail.pushLocal({ manual: true });
+  assert.equal(failPush.pushed, true);
+  assert.equal(failPush.secondaryBackedUp, false);
+  assert.ok(failPush.secondaryError && failPush.secondaryError.includes("Insufficient permissions"));
+  assert.ok(pendingFail.lastError && pendingFail.lastError.includes("Secondary backup failed"));
+
+  // extractGoogleAuthCode helper handles full URL, query string, and raw code.
+  assert.equal(
+    extractGoogleAuthCode("http://127.0.0.1:53682/callback?state=astralsync&code=abc%2F123&scope=drive.file"),
+    "abc/123",
+  );
+  assert.equal(extractGoogleAuthCode("?code=xyz987"), "xyz987");
+  assert.equal(extractGoogleAuthCode("raw-code-42"), "raw-code-42");
+
+  // createObsidianHttpClient promotes Content-Type header to top-level contentType param.
+  let capturedReq = null;
+  const obsHttp = createObsidianHttpClient(async (params) => {
+    capturedReq = params;
+    return { status: 200, headers: {}, text: "ok", arrayBuffer: new ArrayBuffer(0) };
+  });
+  await obsHttp({
+    url: "https://example.com/upload",
+    method: "PUT",
+    headers: {
+      Authorization: "Bearer tok",
+      "Content-Type": "application/octet-stream",
+    },
+    body: new Uint8Array([1, 2, 3]),
+  });
+  assert.equal(capturedReq.contentType, "application/octet-stream");
+  assert.equal(capturedReq.headers.Authorization, "Bearer tok");
+  assert.equal(capturedReq.headers["Content-Type"], undefined);
 });

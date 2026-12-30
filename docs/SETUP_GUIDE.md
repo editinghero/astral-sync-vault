@@ -57,15 +57,42 @@ Useful if you prefer a browser login code with expiring, auto-refreshed tokens a
 
 ## 4. Google Drive Sync
 
-1. Create a project in Google Cloud Console and enable **Google Drive API**.
-2. Configure the OAuth consent screen with only the `https://www.googleapis.com/auth/drive.file` scope.
-3. Create an OAuth Client ID with redirect URI `http://127.0.0.1:53682/callback`.
-   - If you pick **Desktop app**, Google also gives you a **Client Secret** and still requires it during token exchange.
-4. Paste the **Client ID** (and **Client Secret** if Google issued one) into **Settings > Google Drive**.
-5. Tap **Get login URL**, sign in in your browser, copy the full redirected URL from the address bar (the browser may show "site can't be reached" at `127.0.0.1:53682`, which is normal), paste it into AstralSync, and tap **Save**.
-6. Tap **Test** in Settings to verify access to the `AstralSyncVault` folder.
+Because AstralSync has no central servers or shared API keys, you connect your own free Google Cloud OAuth client:
 
-When Google Drive is set as primary in **Edit** mode, it polls roughly every 15 seconds using `changes.list`, auto-applies non-conflicting additions/edits after saving a backup, and queues conflicts for review. Files larger than 4 MiB use Drive's resumable upload endpoint.
+1. Open Google Cloud Console (`https://console.cloud.google.com`) and create a new project (for example, `AstralSync`).
+2. **Enable Google Drive API**: open **APIs & Services > Library**, search for **Google Drive API**, and click **Enable**.
+3. **Configure the OAuth consent screen (Google Auth Platform)**:
+   - Choose **External** (or **Internal** on Google Workspace).
+   - Enter an app name (for example, `AstralSync`), your user support email, and your developer contact email.
+   - Under **Data Access / Scopes**, add **only** `https://www.googleapis.com/auth/drive.file` (this restricts AstralSync to files it creates — it cannot read the rest of your Drive).
+   - Under **Audience / Test users**, add every Gmail address that will sign in. Note: while the app status is **Testing**, Google expires refresh tokens after **7 days** (re-sign in weekly, or publish the app when ready).
+4. **Create the OAuth Client ID**:
+   - Go to **APIs & Services > Credentials > Create Credentials > OAuth client ID** (or **Google Auth Platform > Clients > Create Client**).
+   - **Option 1 (recommended):** pick **Web application**, then add **Authorized redirect URI** `http://127.0.0.1:53682/callback`.
+   - **Option 2:** pick **Desktop app**. Google still issues a **Client Secret** for Desktop apps and requires it during token exchange.
+   - Copy **both** the **Client ID** (`...apps.googleusercontent.com`) and the **Client Secret** (`GOCSPX-...`).
+5. **Sign in inside AstralSync** (in the **Setup Wizard** or **Settings > Google Drive**):
+   - Paste your **OAuth Client ID** and **OAuth Client Secret**.
+   - Tap **Get login URL** (copies and opens the browser).
+   - Sign in with the Gmail address you added as a test user. If Google shows "Google hasn't verified this app", tap **Advanced > Go to AstralSync (unsafe)** — it is your own Google Cloud project.
+   - Approve the `drive.file` permission.
+   - Your browser will redirect to `http://127.0.0.1:53682/callback?code=...` and show **"This site can't be reached"** or **"Connection refused"** — this is normal because nothing is listening on that local port.
+   - Copy the **entire URL** from the browser address bar, paste it into **Authorization code or redirect URL** in AstralSync, and tap **Save code** (or **Save**).
+6. **Verify and sync**:
+   - In the Setup Wizard, tap **Next** to verify access and automatically detect any existing encrypted vault inside `AstralSyncVault`.
+   - In Settings, tap **Test** to verify access to `AstralSyncVault`.
+   - Setup never uploads automatically — tap **Sync** on **AstralSync Home** when you want to perform the first upload.
+
+### Google Drive notes and troubleshooting
+
+- **No subfolders inside `AstralSyncVault`:** AstralSync stores flat opaque files directly inside `AstralSyncVault` (`astralsync.vault.json`, `meta_latest.asm`, and `obj_...asb` encrypted blocks) so filenames and folder trees are never exposed.
+- **Do not create `AstralSyncVault` manually:** with the `drive.file` scope, an OAuth Client ID can only see files and folders created by **that exact Client ID**. Use the same Client ID and Secret on every device sharing the vault.
+- **Access blocked (403):** verify your Gmail address is added under **Audience / Test users** and **Google Drive API** is enabled.
+- **`redirect_uri_mismatch`:** for a **Web application** client, confirm `http://127.0.0.1:53682/callback` is listed exactly under **Authorized redirect URIs** (no trailing slash).
+- **Token stops working after 7 days:** expected when the Google Cloud app is left in **Testing** mode; sign in again or publish the app.
+- **Optional secondary backup:** defaults to **None**. Under **Settings > Sync provider > Backup provider**, choose **Google Drive** (when primary is GitHub) or **GitHub** (when primary is Google Drive) to automatically push a one-way backup after each primary Push/Sync. Both directions support encrypted and unencrypted modes.
+
+When Google Drive is set as primary in **Edit** mode, it polls roughly every 15 seconds using `changes.list`, auto-applies non-conflicting additions/edits after saving a backup, and queues conflicts for review. All uploads use Drive's resumable upload endpoint for reliability across Desktop and Mobile.
 
 ## 5. Manual Locking, Passwords, and Oversized Files
 

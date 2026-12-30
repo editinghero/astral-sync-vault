@@ -14,6 +14,13 @@ import {
   pollGitHubDeviceToken,
   startGitHubDeviceFlow,
 } from "../sync/providers/github";
+import {
+  GoogleDriveSyncProvider,
+  buildGoogleOAuthUrl,
+  exchangeGoogleOAuthCode,
+  extractGoogleAuthCode,
+  generatePkcePair,
+} from "../sync/providers/gdrive";
 import { filterDiffRows } from "../sync/manifest";
 import { formatUnifiedDiff } from "../diff/text-diff";
 
@@ -903,7 +910,16 @@ export interface SetupWizardDeps {
     branch: string;
     token: string;
   };
-  gdrive: { clientId: string };
+  gdrive: {
+    clientId: string;
+    clientSecret: string;
+    accessToken: string;
+    refreshToken: string;
+    tokenExpiresAt: number;
+    rootFolderId: string;
+    startPageToken: string;
+    pollIntervalSeconds: number;
+  };
   onFinish: (
     result: {
       provider: "github" | "gdrive" | "none";
@@ -913,7 +929,7 @@ export interface SetupWizardDeps {
         tokenExpiresAt?: number;
         connectedUser?: string;
       };
-      gdriveClientId: string;
+      gdrive: SetupWizardDeps["gdrive"];
       encryptedBackup: boolean;
       mainPassword: string;
       useSamePasswordForLocks: boolean;
@@ -943,7 +959,10 @@ export class SetupWizardModal extends Modal {
   };
   private repos: Array<{ name: string; owner: string; fullName: string; defaultBranch: string }> = [];
   private newRepoName = "astralsync-vault";
-  private gdriveClientId: string;
+  private gd: SetupWizardDeps["gdrive"];
+  private gdrivePkceVerifier = "";
+  private gdriveAuthCode = "";
+  private readonly gdriveRedirect = "http://127.0.0.1:53682/callback";
   private mainPassword = "";
   private encryptedBackup = true;
   private remoteExists = false;
@@ -958,7 +977,7 @@ export class SetupWizardModal extends Modal {
     this.provider = deps.initialProvider;
     this.deviceName = deps.deviceName;
     this.gh = { ...deps.github, branch: deps.github.branch || "main" };
-    this.gdriveClientId = deps.gdrive.clientId;
+    this.gd = { ...deps.gdrive };
   }
 
   override onOpen(): void {
@@ -1162,11 +1181,111 @@ export class SetupWizardModal extends Modal {
         const box = contentEl.createDiv({ cls: "astralsync-group astralsync-mt" });
         const cidIn = box.createEl("input", {
           type: "text",
-          value: this.gdriveClientId,
-          attr: { placeholder: "Google OAuth Client ID", style: "width:100%;" },
+          value: this.gd.clientId,
+          cls: "astralsync-input-full",
+          attr: { placeholder: "Google OAuth Client ID (...apps.googleusercontent.com)" },
         });
         attachFocusScroll(cidIn);
-        cidIn.addEventListener("input", () => (this.gdriveClientId = cidIn.value.trim()));
+        cidIn.addEventListener("input", () => (this.gd.clientId = cidIn.value.trim()));
+
+        const secIn = box.createEl("input", {
+          type: "password",
+          value: this.gd.clientSecret,
+          cls: "astralsync-input-full",
+          attr: { placeholder: "Google OAuth Client Secret (required for Desktop clients)" },
+        });
+        attachFocusScroll(secIn);
+        secIn.addEventListener("input", () => (this.gd.clientSecret = secIn.value.trim()));
+
+        const isConnected = Boolean(this.gd.accessToken.trim() || this.gd.refreshToken.trim());
+        if (isConnected) {
+          box.createDiv({
+            cls: "astralsync-helper-text",
+            text: "Signed in to Google Drive (uses AstralSyncVault folder). Tap Next to check for an existing vault.",
+          });
+          const discBtn = box.createEl("button", { text: "Disconnect Google Drive" });
+          discBtn.addEventListener("click", () => {
+            this.gd.accessToken = "";
+            this.gd.refreshToken = "";
+            this.gd.tokenExpiresAt = 0;
+            this.gd.rootFolderId = "";
+            this.gd.startPageToken = "";
+            this.remoteExists = false;
+            this.remoteVaultHeader = null;
+            this.restoreMode = "none";
+            this.renderStep();
+          });
+        } else {
+          box.createDiv({
+            cls: "astralsync-helper-text",
+            text: "Tap Get login URL, sign in, copy the full redirected URL (even if the browser says site cannot be reached), paste it below, and tap Save code.",
+          });
+          const authBtnRow = box.createDiv({ cls: "astralsync-button-row" });
+          const getUrlBtn = authBtnRow.createEl("button", { text: "Get login URL", cls: "mod-cta" });
+          getUrlBtn.addEventListener("click", () => {
+            void (async () => {
+              if (!this.gd.clientId.trim()) {
+                new Notice("Enter Google OAuth Client ID first.");
+                return;
+              }
+              try {
+                const pkce = await generatePkcePair();
+                this.gdrivePkceVerifier = pkce.codeVerifier;
+                const url = buildGoogleOAuthUrl({
+                  clientId: this.gd.clientId.trim(),
+                  redirectUri: this.gdriveRedirect,
+                  codeChallenge: pkce.codeChallenge,
+                  state: "astralsync",
+                });
+                await navigator.clipboard?.writeText(url).catch(() => undefined);
+                window.open(url, "_blank");
+                new Notice("Login URL opened and copied.");
+              } catch (err) {
+                new Notice(`Could not start login: ${err instanceof Error ? err.message : String(err)}`);
+              }
+            })();
+          });
+
+          const codeRow = box.createDiv({ cls: "astralsync-inline-controls astralsync-mt" });
+          const codeIn = codeRow.createEl("input", {
+            type: "text",
+            value: this.gdriveAuthCode,
+            cls: "astralsync-input-grow",
+            attr: { placeholder: "Paste code or full callback URL" },
+          });
+          attachFocusScroll(codeIn);
+          codeIn.addEventListener("input", () => (this.gdriveAuthCode = codeIn.value.trim()));
+          const saveCodeBtn = codeRow.createEl("button", { text: "Save code" });
+          saveCodeBtn.addEventListener("click", () => {
+            void (async () => {
+              const code = extractGoogleAuthCode(this.gdriveAuthCode);
+              if (!code || !this.gdrivePkceVerifier) {
+                new Notice("Tap Get login URL first, then paste the redirected URL or code.");
+                return;
+              }
+              saveCodeBtn.disabled = true;
+              try {
+                const tokens = await exchangeGoogleOAuthCode(this.deps.http, {
+                  clientId: this.gd.clientId.trim(),
+                  clientSecret: this.gd.clientSecret.trim() || undefined,
+                  code,
+                  redirectUri: this.gdriveRedirect,
+                  codeVerifier: this.gdrivePkceVerifier,
+                });
+                this.gd.accessToken = tokens.accessToken;
+                if (tokens.refreshToken) this.gd.refreshToken = tokens.refreshToken;
+                this.gd.tokenExpiresAt = tokens.expiresAt;
+                this.gdriveAuthCode = "";
+                new Notice("Google Drive signed in.");
+                this.renderStep();
+              } catch (err) {
+                new Notice(`OAuth failed: ${err instanceof Error ? err.message : String(err)}`, 8000);
+              } finally {
+                saveCodeBtn.disabled = false;
+              }
+            })();
+          });
+        }
       }
 
       const nav = contentEl.createDiv({ cls: "astralsync-button-row" });
@@ -1231,6 +1350,45 @@ export class SetupWizardModal extends Modal {
             } finally {
               nextBtn.disabled = false;
             }
+          } else if (this.provider === "gdrive") {
+            if (!this.gd.clientId.trim()) {
+              new Notice("Enter Google OAuth Client ID first (or choose Local only).");
+              return;
+            }
+            if (!(this.gd.accessToken.trim() || this.gd.refreshToken.trim())) {
+              new Notice("Sign in with Google Drive first (Get login URL, paste URL/code, Save code).");
+              return;
+            }
+            nextBtn.disabled = true;
+            try {
+              const tempGd = new GoogleDriveSyncProvider(
+                () => this.gd,
+                async () => undefined,
+                this.deps.http,
+              );
+              await tempGd.testConnection();
+              try {
+                this.remoteVaultHeader = await tempGd.readVaultHeader();
+                this.remoteExists = Boolean(this.remoteVaultHeader);
+                this.restoreMode = this.remoteExists ? "full" : "none";
+              } catch {
+                this.remoteVaultHeader = null;
+                this.remoteExists = false;
+                this.restoreMode = "none";
+              }
+            } catch (err) {
+              new Notice(
+                `Google Drive check failed: ${err instanceof Error ? err.message : String(err)}`,
+                8000,
+              );
+              return;
+            } finally {
+              nextBtn.disabled = false;
+            }
+          } else {
+            this.remoteVaultHeader = null;
+            this.remoteExists = false;
+            this.restoreMode = "none";
           }
           this.step = 2;
           this.renderStep();
@@ -1282,9 +1440,13 @@ export class SetupWizardModal extends Modal {
       }
 
       if (this.remoteExists) {
+        const remoteLabel =
+          this.provider === "gdrive"
+            ? "Google Drive (AstralSyncVault)"
+            : `${this.gh.owner}/${this.gh.repo}`;
         const detectedBox = contentEl.createDiv({ cls: "astralsync-warning-banner" });
         detectedBox.setText(
-          `Existing encrypted vault detected in ${this.gh.owner}/${this.gh.repo}. Enter your master password below to verify and choose what to restore (vault paths and workspace files are never restored).`,
+          `Existing encrypted vault detected in ${remoteLabel}. Enter your master password below to verify and choose what to restore (vault paths and workspace files are never restored).`,
         );
 
         const restoreRow = contentEl.createDiv({ cls: "astralsync-button-row" });
@@ -1419,7 +1581,7 @@ export class SetupWizardModal extends Modal {
               provider: this.provider,
               deviceName: this.deviceName,
               github: this.gh,
-              gdriveClientId: this.gdriveClientId,
+              gdrive: this.gd,
               encryptedBackup: this.encryptedBackup,
               mainPassword: this.mainPassword,
               useSamePasswordForLocks: this.useSamePasswordForLocks,
@@ -1570,10 +1732,13 @@ export class GuideModal extends Modal {
     contentEl.createEl("h3", { text: "3. Google Drive Setup (Optional)" });
     const gdSteps = contentEl.createEl("ol");
     for (const s of [
-      "Create a Google Cloud project and enable Google Drive API.",
-      "Add only the drive.file scope to the OAuth consent screen.",
-      "Create an OAuth Client ID with redirect http://127.0.0.1:53682/callback (if Google creates a Desktop App client, copy its Client Secret too).",
-      "Paste the Client ID (and optional Client Secret) in Settings > Google Drive, tap Get login URL, sign in, copy the returned URL (even if the browser says site cannot be reached), paste it in AstralSync, and tap Save.",
+      "Open console.cloud.google.com and create a project (for example, AstralSync).",
+      "Open APIs & Services > Library, search Google Drive API, and click Enable.",
+      "Configure Google Auth Platform / OAuth consent screen: pick External, fill in App name and emails, add ONLY the https://www.googleapis.com/auth/drive.file scope, and add your Gmail under Audience / Test users (note: apps left in Testing mode expire tokens after 7 days).",
+      "Open Credentials / Clients > Create OAuth client ID. Pick Web application and add Authorized redirect URI http://127.0.0.1:53682/callback (or pick Desktop app). Copy both the Client ID and Client Secret.",
+      "In AstralSync Setup (or Settings > Google Drive), paste Client ID and Client Secret, tap Get login URL, sign in (if warned unverified app, tap Advanced > Continue — it is your own project), and approve drive.file.",
+      "The browser redirects to http://127.0.0.1:53682/callback?code=... and shows site cannot be reached (normal). Copy the FULL URL from the address bar, paste it into AstralSync, and tap Save code / Save.",
+      "Use the same OAuth Client ID on all devices and do NOT create AstralSyncVault manually (drive.file only sees files created by that Client ID). Files inside AstralSyncVault are flat opaque files (no subfolders). Tap Sync on Home for the first upload.",
     ]) {
       gdSteps.createEl("li", { text: s });
     }

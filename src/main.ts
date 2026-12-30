@@ -141,7 +141,7 @@ function createDefaultState(deviceId: string): PersistedPluginState {
       requireMasterPasswordOnOpen: false,
       vaultLocked: false,
       primaryProvider: "github",
-      secondaryProvider: "gdrive",
+      secondaryProvider: "none",
       github: {
         authMethod: "pat",
         clientId: "",
@@ -663,8 +663,13 @@ export default class AstralSyncPlugin extends Plugin {
   }
 
   rebuildProviders(): void {
-    const primary = this.makeProvider(this.state.settings.primaryProvider);
-    const secondary = this.makeProvider(this.state.settings.secondaryProvider);
+    const primaryKind = this.state.settings.primaryProvider;
+    const secondaryKind =
+      this.state.settings.secondaryProvider === primaryKind
+        ? "none"
+        : this.state.settings.secondaryProvider;
+    const primary = this.makeProvider(primaryKind);
+    const secondary = this.makeProvider(secondaryKind);
     this.syncEngine.setProviders(primary, secondary);
     this.explorerMask?.update();
   }
@@ -689,11 +694,21 @@ export default class AstralSyncPlugin extends Plugin {
       },
       gdrive: {
         clientId: this.state.settings.gdrive.clientId,
+        clientSecret: this.state.settings.gdrive.clientSecret,
+        accessToken: this.state.settings.gdrive.accessToken,
+        refreshToken: this.state.settings.gdrive.refreshToken,
+        tokenExpiresAt: this.state.settings.gdrive.tokenExpiresAt,
+        rootFolderId: this.state.settings.gdrive.rootFolderId,
+        startPageToken: this.state.settings.gdrive.startPageToken,
+        pollIntervalSeconds: this.state.settings.gdrive.pollIntervalSeconds,
       },
       onFinish: async (res, onProgress) => {
         const s = this.state.settings;
         s.device.deviceName = res.deviceName;
         s.primaryProvider = res.provider;
+        if (s.secondaryProvider === s.primaryProvider) {
+          s.secondaryProvider = "none";
+        }
         s.useSamePasswordForLocks = res.useSamePasswordForLocks;
         s.vaultLocked = false;
         s.github = {
@@ -709,8 +724,17 @@ export default class AstralSyncPlugin extends Plugin {
           connectedUser: res.github.connectedUser ?? s.github.connectedUser,
           keepLastNCommits: res.keepLastNCommits,
         };
-        if (res.gdriveClientId) {
-          s.gdrive.clientId = res.gdriveClientId;
+        if (res.provider === "gdrive" || res.gdrive.clientId || res.gdrive.refreshToken || res.gdrive.accessToken) {
+          s.gdrive = {
+            ...s.gdrive,
+            clientId: res.gdrive.clientId,
+            clientSecret: res.gdrive.clientSecret,
+            accessToken: res.gdrive.accessToken,
+            refreshToken: res.gdrive.refreshToken,
+            tokenExpiresAt: res.gdrive.tokenExpiresAt,
+            rootFolderId: res.gdrive.rootFolderId,
+            startPageToken: res.gdrive.startPageToken,
+          };
         }
         s.encryptedBackup = res.encryptedBackup;
         this.rebuildProviders();
@@ -725,7 +749,7 @@ export default class AstralSyncPlugin extends Plugin {
             s.kdf.opsLimit,
             s.kdf.memLimit,
           );
-          if (res.provider === "github" && res.remoteExists && res.restoreMode !== "none") {
+          if (res.provider !== "none" && res.remoteExists && res.restoreMode !== "none") {
             onProgress(25, "Unlocking detected vault...");
             await this.syncEngine.initializeOrUnlockSyncKey(res.mainPassword);
             const restoreRes = await this.syncEngine.restoreRemoteVault(
@@ -734,6 +758,7 @@ export default class AstralSyncPlugin extends Plugin {
             );
             s.setupCompleted = true;
             await this.savePluginState();
+            this.restartAutoDriveTimer();
             onProgress(100, "Restore complete.");
             this.explorerMask.update();
             await this.openDashboard();
@@ -752,13 +777,14 @@ export default class AstralSyncPlugin extends Plugin {
         } else {
           this.state.settings.bootGateHeader = null;
           this.syncEngine.clearSyncKey();
-          if (res.provider === "github" && res.remoteExists && res.restoreMode !== "none") {
+          if (res.provider !== "none" && res.remoteExists && res.restoreMode !== "none") {
             const restoreRes = await this.syncEngine.restoreRemoteVault(
               (pct, step) => onProgress(20 + Math.round(pct * 0.75), step),
               { configOnly: res.restoreMode === "config-only" },
             );
             s.setupCompleted = true;
             await this.savePluginState();
+            this.restartAutoDriveTimer();
             onProgress(100, "Restore complete.");
             this.explorerMask.update();
             await this.openDashboard();
@@ -775,6 +801,7 @@ export default class AstralSyncPlugin extends Plugin {
 
         s.setupCompleted = true;
         await this.savePluginState();
+        this.restartAutoDriveTimer();
         onProgress(100, "Setup complete.");
         this.explorerMask.update();
         await this.openDashboard();
@@ -782,7 +809,7 @@ export default class AstralSyncPlugin extends Plugin {
           res.provider === "github"
             ? "Setup complete. Tap Push on Home when you want to upload."
             : res.provider === "gdrive"
-              ? "Setup complete. Finish Google sign-in in Settings."
+              ? "Setup complete. Tap Sync on Home when you want to upload."
               : "Setup complete (local only).",
           5000,
         );
@@ -2128,10 +2155,16 @@ export default class AstralSyncPlugin extends Plugin {
             onProgress: (pct, step) => this.setProgress(true, pct, step),
           });
           this.setProgress(false, res.pushed ? 100 : 0, res.pushed ? "Push complete" : "");
+          const secMsg = res.secondaryError
+            ? ` Secondary backup failed: ${res.secondaryError}`
+            : res.secondaryBackedUp
+              ? " Secondary backup updated."
+              : "";
           new Notice(
             res.pushed
-              ? `Pushed ${res.uploadedBlobCount} block(s).${res.skippedLargeFiles.length > 0 ? ` Skipped ${res.skippedLargeFiles.length} oversized file(s).` : ""}`
+              ? `Pushed ${res.uploadedBlobCount} block(s).${secMsg}${res.skippedLargeFiles.length > 0 ? ` Skipped ${res.skippedLargeFiles.length} oversized file(s).` : ""}`
               : res.reason ?? "Push skipped.",
+            res.secondaryError ? 8000 : 5000,
           );
           if (res.skippedLargeFiles.length > 0) {
             this.openSkippedFilesModal();
@@ -2171,10 +2204,16 @@ export default class AstralSyncPlugin extends Plugin {
         res.pushed ? 100 : 0,
         res.pushed ? `${verb} complete (${res.uploadedBlobCount} uploaded)` : res.reason ?? "",
       );
+      const secMsg = res.secondaryError
+        ? ` Secondary backup failed: ${res.secondaryError}`
+        : res.secondaryBackedUp
+          ? " Secondary backup updated."
+          : "";
       new Notice(
         res.pushed
-          ? `${verb} complete: ${res.uploadedBlobCount} block(s) uploaded.${res.skippedLargeFiles.length > 0 ? ` Skipped ${res.skippedLargeFiles.length} oversized file(s).` : ""}`
+          ? `${verb} complete: ${res.uploadedBlobCount} block(s) uploaded.${secMsg}${res.skippedLargeFiles.length > 0 ? ` Skipped ${res.skippedLargeFiles.length} oversized file(s).` : ""}`
           : res.reason ?? `${verb} skipped.`,
+        res.secondaryError ? 8000 : 5000,
       );
       if (res.skippedLargeFiles.length > 0) {
         this.openSkippedFilesModal();

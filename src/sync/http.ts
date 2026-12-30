@@ -67,6 +67,7 @@ export function createObsidianHttpClient(
   requestUrlFn: (params: {
     url: string;
     method?: string;
+    contentType?: string;
     headers?: Record<string, string>;
     body?: string | ArrayBuffer;
     throw?: boolean;
@@ -86,10 +87,23 @@ export function createObsidianHttpClient(
     } else {
       body = req.body;
     }
+    let contentType: string | undefined;
+    let headers: Record<string, string> | undefined;
+    if (req.headers) {
+      headers = {};
+      for (const [k, v] of Object.entries(req.headers)) {
+        if (k.toLowerCase() === "content-type") {
+          contentType = v;
+        } else {
+          headers[k] = v;
+        }
+      }
+    }
     const resp = await requestUrlFn({
       url: req.url,
       method: req.method,
-      headers: req.headers,
+      contentType,
+      headers,
       body,
       throw: false,
     });
