@@ -21,6 +21,7 @@ const STATUS_LABEL: Record<SyncStatus, string> = {
  */
 export class AstralDashboardView extends ItemView {
   private readonly plugin: AstralSyncPlugin;
+  private driveCountdownEl: HTMLElement | null = null;
 
   constructor(leaf: WorkspaceLeaf, plugin: AstralSyncPlugin) {
     super(leaf);
@@ -40,7 +41,31 @@ export class AstralDashboardView extends ItemView {
   }
 
   override async onOpen(): Promise<void> {
+    this.registerInterval(
+      window.setInterval(() => {
+        this.updateDriveCountdownText();
+      }, 1000),
+    );
     await this.render();
+  }
+
+  private updateDriveCountdownText(): void {
+    const el = this.driveCountdownEl;
+    if (!el) return;
+    const st = this.plugin.getDriveAutoSyncStatus();
+    if (!st) {
+      el.setText("");
+      return;
+    }
+    if (st.needsKey) {
+      el.setText("Google Drive auto-sync waiting (tap Sync once to unlock)");
+    } else if (st.running) {
+      el.setText("Google Drive updating now...");
+    } else if (st.dirty) {
+      el.setText(`Google Drive updating in ${st.secondsLeft}s`);
+    } else {
+      el.setText(`Google Drive checking in ${st.secondsLeft}s`);
+    }
   }
 
   async refresh(): Promise<void> {
@@ -151,6 +176,12 @@ export class AstralDashboardView extends ItemView {
     meta.createSpan({
       text: `Pending: ${p.pendingLocalChanges.length} | Conflicts: ${p.queuedConflicts.length}`,
     });
+    if (s.primaryProvider === "gdrive" && mode === "edit" && !s.paused) {
+      this.driveCountdownEl = meta.createSpan();
+      this.updateDriveCountdownText();
+    } else {
+      this.driveCountdownEl = null;
+    }
 
     if (progress.active || progress.percent > 0) {
       const wrap = statusGroup.createDiv({ cls: "astralsync-progress-wrap" });

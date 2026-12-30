@@ -6,6 +6,7 @@ import path from "node:path";
 import { execFileSync } from "node:child_process";
 
 import {
+  DEFAULT_GDRIVE_POLL_SECONDS,
   GoogleDriveSyncProvider,
   GOOGLE_DRIVE_FILE_SCOPE,
   LeaseConflictError,
@@ -1206,4 +1207,6 @@ test("secondary backup reuses primary encrypted blobs, uploads only changed bloc
     Buffer.from(await pri.readLatestManifest()).equals(Buffer.from(await sec.readLatestManifest())),
     true,
   );
+  // Default Google Drive auto-sync interval is 30 seconds.
+  assert.equal(DEFAULT_GDRIVE_POLL_SECONDS, 30);
 });

@@ -202,6 +202,8 @@ export default class AstralSyncPlugin extends Plugin {
 
   private statusBarEl!: HTMLElement;
   private driveTimerId: number | null = null;
+  private driveNextSyncAtMs = 0;
+  private driveLocalDirty = false;
   private drivePollInFlight = false;
   private vaultLockInProgress = false;
   private activeActions = new Set<string>();
@@ -303,6 +305,7 @@ export default class AstralSyncPlugin extends Plugin {
 
     this.registerCommands();
     this.registerFileMenu();
+    this.registerDriveAutoWatchers();
     this.addSettingTab(new AstralSyncSettingTab(this.app, this));
 
     const clearOnExit = () => {
@@ -586,6 +589,9 @@ export default class AstralSyncPlugin extends Plugin {
       gh.refreshToken = this.readSecret(AstralSyncPlugin.SECRET_GITHUB_REFRESH);
     }
     const gd = this.state.settings.gdrive;
+    if (!gd.pollIntervalSeconds || gd.pollIntervalSeconds === 15) {
+      gd.pollIntervalSeconds = DEFAULT_GDRIVE_POLL_SECONDS;
+    }
     if (gd.clientSecret) {
       this.writeSecret(AstralSyncPlugin.SECRET_GDRIVE_CLIENT_SECRET, gd.clientSecret);
       migrated = true;
@@ -974,6 +980,118 @@ export default class AstralSyncPlugin extends Plugin {
     }
   }
 
+  private registerDriveAutoWatchers(): void {
+    const onVaultChange = (filePath: string, oldPath?: string) => {
+      const cfg = this.getConfigDir();
+      const includeCfg = this.state.settings.syncVaultConfig !== false;
+      const ignoredNew = shouldIgnoreVaultPath(filePath, cfg, includeCfg);
+      const ignoredOld = oldPath ? shouldIgnoreVaultPath(oldPath, cfg, includeCfg) : true;
+      if (ignoredNew && ignoredOld) return;
+      if (oldPath) this.syncEngine.invalidateScanCache(oldPath);
+      this.syncEngine.invalidateScanCache(filePath);
+      if (
+        this.vaultLockInProgress ||
+        this.drivePollInFlight ||
+        this.activeActions.has("remote-sync")
+      ) {
+        return;
+      }
+      this.driveLocalDirty = true;
+    };
+    this.registerEvent(this.app.vault.on("modify", (f) => onVaultChange(f.path)));
+    this.registerEvent(this.app.vault.on("create", (f) => onVaultChange(f.path)));
+    this.registerEvent(this.app.vault.on("delete", (f) => onVaultChange(f.path)));
+    this.registerEvent(
+      this.app.vault.on("rename", (f, oldPath) => onVaultChange(f.path, oldPath)),
+    );
+  }
+
+  getDriveAutoSyncStatus(): {
+    secondsLeft: number;
+    dirty: boolean;
+    running: boolean;
+    needsKey: boolean;
+  } | null {
+    if (
+      this.driveTimerId === null ||
+      this.state.settings.primaryProvider !== "gdrive" ||
+      this.syncEngine.getStartupMode() !== "edit" ||
+      this.state.settings.paused
+    ) {
+      return null;
+    }
+    const secondsLeft = Math.max(
+      0,
+      Math.ceil((this.driveNextSyncAtMs - Date.now()) / 1000),
+    );
+    return {
+      secondsLeft,
+      dirty:
+        this.driveLocalDirty ||
+        this.state.pending.pendingLocalChanges.length > 0,
+      running: this.drivePollInFlight || this.activeActions.has("remote-sync"),
+      needsKey:
+        this.state.settings.encryptedBackup !== false &&
+        !this.syncEngine.hasSyncKey(),
+    };
+  }
+
+  private async runAutoDriveCycle(intervalMs: number): Promise<void> {
+    const needsKey = this.state.settings.encryptedBackup !== false;
+    if (
+      (needsKey && !this.syncEngine.hasSyncKey()) ||
+      this.state.settings.paused ||
+      this.syncEngine.getStartupMode() !== "edit" ||
+      this.state.settings.primaryProvider !== "gdrive" ||
+      this.drivePollInFlight ||
+      this.activeActions.has("remote-sync")
+    ) {
+      this.driveNextSyncAtMs = Date.now() + intervalMs;
+      return;
+    }
+    this.drivePollInFlight = true;
+    this.activeActions.add("remote-sync");
+    try {
+      const pullRes = await this.syncEngine.runAutoDrivePullStep();
+      const shouldPush =
+        pullRes.queuedConflicts.length === 0 &&
+        (this.driveLocalDirty || this.state.pending.pendingLocalChanges.length > 0);
+      if (
+        shouldPush &&
+        !this.state.settings.paused &&
+        this.syncEngine.getStartupMode() === "edit" &&
+        this.state.settings.primaryProvider === "gdrive"
+      ) {
+        this.setProgress(true, 5, "Auto-syncing changed files to Google Drive...");
+        const pushRes = await this.syncEngine.pushLocal({
+          manual: false,
+          onProgress: (pct, step) => this.setProgress(true, pct, step),
+          onSecondaryProgress: (pct, step) => this.setProgress(true, pct, step),
+        });
+        if (pushRes.pushed) {
+          this.driveLocalDirty = false;
+          this.setProgress(false, 100, "Google Drive up to date");
+          if (pushRes.uploadedBlobCount > 0) {
+            new Notice(
+              `Google Drive synced ${pushRes.uploadedBlobCount} changed block(s).${pushRes.secondaryBackedUp ? " Secondary updated." : ""}${pushRes.secondaryError ? ` Secondary failed: ${pushRes.secondaryError}` : ""}`,
+              pushRes.secondaryError ? 8000 : 3500,
+            );
+          }
+        } else {
+          this.setProgress(false, 0, "");
+        }
+      }
+    } catch (err) {
+      this.setProgress(false, 0, "");
+      new Notice(`Drive sync error: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      this.activeActions.delete("remote-sync");
+      this.drivePollInFlight = false;
+      this.driveNextSyncAtMs = Date.now() + intervalMs;
+      this.refreshDashboards();
+    }
+  }
+
   restartAutoDriveTimer(): void {
     this.stopAutoDriveTimer();
     if (
@@ -983,26 +1101,12 @@ export default class AstralSyncPlugin extends Plugin {
     ) {
       return;
     }
-    const ms = Math.max(10, this.state.settings.gdrive.pollIntervalSeconds || 15) * 1000;
+    const ms =
+      Math.max(15, this.state.settings.gdrive.pollIntervalSeconds || DEFAULT_GDRIVE_POLL_SECONDS) *
+      1000;
+    this.driveNextSyncAtMs = Date.now() + ms;
     this.driveTimerId = window.setInterval(() => {
-      const needsKey = this.state.settings.encryptedBackup !== false;
-      if (
-        (needsKey && !this.syncEngine.hasSyncKey()) ||
-        this.state.settings.paused ||
-        this.drivePollInFlight ||
-        this.activeActions.has("remote-sync")
-      ) {
-        return;
-      }
-      this.drivePollInFlight = true;
-      void this.syncEngine
-        .runAutoDrivePullStep()
-        .catch((err) => {
-          new Notice(`Drive sync error: ${err instanceof Error ? err.message : String(err)}`);
-        })
-        .finally(() => {
-          this.drivePollInFlight = false;
-        });
+      void this.runAutoDriveCycle(ms);
     }, ms);
     this.registerInterval(this.driveTimerId);
   }
@@ -1012,6 +1116,7 @@ export default class AstralSyncPlugin extends Plugin {
       window.clearInterval(this.driveTimerId);
       this.driveTimerId = null;
     }
+    this.driveNextSyncAtMs = 0;
   }
 
   private updateStatusBar(status: SyncStatus, message?: string): void {
@@ -2307,6 +2412,15 @@ export default class AstralSyncPlugin extends Plugin {
               onProgress: (pct, step) => this.setProgress(true, pct, step),
               onSecondaryProgress: (pct, step) => this.setProgress(true, pct, step),
             });
+            if (res.pushed) {
+              this.driveLocalDirty = false;
+              if (this.driveTimerId !== null) {
+                const ms =
+                  Math.max(15, this.state.settings.gdrive.pollIntervalSeconds || DEFAULT_GDRIVE_POLL_SECONDS) *
+                  1000;
+                this.driveNextSyncAtMs = Date.now() + ms;
+              }
+            }
             this.setProgress(false, res.pushed ? 100 : 0, res.pushed ? "Push complete" : "");
             const secMsg = res.secondaryError
               ? ` Secondary backup failed: ${res.secondaryError}`
@@ -2362,6 +2476,15 @@ export default class AstralSyncPlugin extends Plugin {
             ),
           onSecondaryProgress: (pct, step) => this.setProgress(true, pct, step),
         });
+        if (res.pushed) {
+          this.driveLocalDirty = false;
+          if (this.driveTimerId !== null) {
+            const ms =
+              Math.max(15, this.state.settings.gdrive.pollIntervalSeconds || DEFAULT_GDRIVE_POLL_SECONDS) *
+              1000;
+            this.driveNextSyncAtMs = Date.now() + ms;
+          }
+        }
         this.setProgress(
           false,
           res.pushed ? 100 : 0,

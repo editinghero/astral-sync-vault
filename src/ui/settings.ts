@@ -58,6 +58,8 @@ export class AstralSyncSettingTab extends PluginSettingTab {
       }
       case "gdrive.clientId":
         return s.gdrive.clientId;
+      case "gdrive.pollIntervalSeconds":
+        return Math.max(15, Math.floor(s.gdrive.pollIntervalSeconds || 30));
       case "kdf.memLimitMiB":
         return Math.round(s.kdf.memLimit / 1048576);
       case "kdf.opsLimit":
@@ -156,6 +158,11 @@ export class AstralSyncSettingTab extends PluginSettingTab {
       case "gdrive.clientId":
         s.gdrive.clientId = String(value ?? "").trim();
         await this.plugin.savePluginState();
+        break;
+      case "gdrive.pollIntervalSeconds":
+        s.gdrive.pollIntervalSeconds = Math.max(15, Math.min(300, Math.floor(Number(value) || 30)));
+        await this.plugin.savePluginState();
+        this.plugin.restartAutoDriveTimer();
         break;
       case "kdf.memLimitMiB":
         s.kdf.memLimit = Math.max(8, Math.floor(Number(value) || 64)) * 1048576;
@@ -563,6 +570,18 @@ export class AstralSyncSettingTab extends PluginSettingTab {
           : "Not connected.";
 
       const gdItems: SettingGroupItem[] = [
+        {
+          name: "Auto-sync interval (seconds)",
+          desc: "Default 30s. When Google Drive is primary in Edit mode, only changed files are pushed automatically.",
+          control: {
+            type: "number",
+            key: "gdrive.pollIntervalSeconds",
+            defaultValue: 30,
+            min: 15,
+            max: 300,
+            step: 5,
+          },
+        },
         {
           name: "OAuth Client ID",
           desc: gdDesc,
