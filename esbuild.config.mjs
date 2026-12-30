@@ -26,7 +26,7 @@ const shimNodeBuiltinsPlugin = {
 };
 
 const banner = `/*
- * AstralSync v0.1.6 (MIT License)
+ * AstralSync v0.1.7 (MIT License)
  * Bundles libsodium-wrappers-sumo (ISC License, Frank Denis).
  */`;
 
