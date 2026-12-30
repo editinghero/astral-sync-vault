@@ -691,14 +691,16 @@ test("multi-chunk binary attachment locking, offline-decrypt CLI, binary merge p
   assert.ok(bytesEqual(await st.readBytes("img/a.png"), rawLocal));
   assert.ok(bytesEqual(await st.readBytes(mergeRes.conflictCopyPath), rawRemote));
 
-  // Oversized >15 MiB encryption fails cleanly with human-readable message
+  // Oversized >15 MiB file is skipped (never uploaded unencrypted and never aborts the push!)
   const stHuge = makeMemoryStorage();
+  stHuge.files.set("notes/ok.md", utf8Encode("still pushed"));
   stHuge.files.set("video/huge.mp4", new Uint8Array(MAX_SAFE_ENCRYPT_BYTES + 1));
+  const pendingHuge = makePending();
   const engHuge = new SyncEngine({
     storage: stHuge,
     lockManager: new LockManager(),
     getSettings: () => makeSettings("d1", "Phone", gdSettings, true),
-    getPending: () => makePending(),
+    getPending: () => pendingHuge,
     getBaseManifest: () => null,
     setBaseManifest: () => undefined,
     persistState: async () => undefined,
@@ -706,8 +708,11 @@ test("multi-chunk binary attachment locking, offline-decrypt CLI, binary merge p
   });
   engHuge.setProviders(gd, null);
   await engHuge.initializeOrUnlockSyncKey("pw-huge");
-  await assert.rejects(
-    () => engHuge.pushLocal({ manual: true, afterDiffReview: true }),
-    /15 MiB/,
-  );
+  const hugeRes = await engHuge.pushLocal({ manual: true, afterDiffReview: true });
+  assert.equal(hugeRes.pushed, true);
+  assert.equal(hugeRes.uploadedBlobCount, 1);
+  assert.equal(hugeRes.skippedLargeFiles.length, 1);
+  assert.equal(hugeRes.skippedLargeFiles[0].path, "video/huge.mp4");
+  assert.equal(hugeRes.skippedLargeFiles[0].operation, "push");
+  assert.equal(pendingHuge.skippedLargeFiles.length, 1);
 });

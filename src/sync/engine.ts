@@ -3,6 +3,7 @@ import type {
   DiffRow,
   LocalFileSnapshot,
   PendingSyncState,
+  SkippedLargeFile,
   StartupMode,
   SyncFileEntry,
   SyncFileSegment,
@@ -12,9 +13,9 @@ import type {
 } from "../types";
 import { concatBytes, isMarkdownPath, utf8Decode, utf8Encode } from "../crypto/encoding";
 import {
-  MAX_SAFE_ENCRYPT_BYTES,
   PACK_MAX_BYTES,
   PACK_TARGET_BYTES,
+  resolveMaxEncryptBytes,
   SMALL_FILE_PACK_THRESHOLD_BYTES,
 } from "../types";
 import {
@@ -53,6 +54,7 @@ export interface VaultStorage {
   writeBytes(logicalPath: string, data: Uint8Array): Promise<void>;
   deleteFile(logicalPath: string): Promise<void>;
   exists(logicalPath: string): Promise<boolean>;
+  getFileSize?(logicalPath: string): Promise<number>;
   backupFile(
     logicalPath: string,
     tag: string,
@@ -76,6 +78,7 @@ export interface PushResult {
   revisionId: string | null;
   uploadedBlobCount: number;
   secondaryBackedUp: boolean;
+  skippedLargeFiles: SkippedLargeFile[];
   reason?: string;
 }
 
@@ -283,6 +286,10 @@ export class SyncEngine {
     this.setStatus(this.getSettings().lastSyncedRevisionId ? "synced" : "local-only");
   }
 
+  private getMaxEncryptBytes(): number {
+    return resolveMaxEncryptBytes(this.getSettings().maxEncryptFileMiB);
+  }
+
   private async yieldUi(): Promise<void> {
     if (typeof window !== "undefined") {
       await new Promise((r) => window.setTimeout(r, 0));
@@ -291,6 +298,7 @@ export class SyncEngine {
 
   async scanLocalFiles(
     onProgress?: (done: number, total: number) => void,
+    opts?: { skipOversizedBytes?: number; outSkipped?: SkippedLargeFile[] },
   ): Promise<Record<string, LocalFileSnapshot>> {
     const all = await this.storage.listVaultFiles();
     const configDir = this.getConfigDir();
@@ -298,6 +306,17 @@ export class SyncEngine {
     const out: Record<string, LocalFileSnapshot> = {};
     for (let i = 0; i < paths.length; i++) {
       const logicalPath = paths[i];
+      if (opts?.skipOversizedBytes && this.storage.getFileSize) {
+        const sz = await this.storage.getFileSize(logicalPath);
+        if (sz > opts.skipOversizedBytes) {
+          opts.outSkipped?.push({ path: logicalPath, sizeBytes: sz, operation: "push" });
+          if (onProgress && (i === 0 || (i + 1) % 10 === 0 || i + 1 === paths.length)) {
+            onProgress(i + 1, paths.length);
+            await this.yieldUi();
+          }
+          continue;
+        }
+      }
       const bytes = await this.storage.readBytes(logicalPath);
       const hash = await blake2b256Hex(bytes);
       const det = detectLockStateFromBytes(logicalPath, bytes);
@@ -718,7 +737,10 @@ export class SyncEngine {
       onProgress?.(35, "Reading remote file list...");
       const { headRefSha, manifest: remoteManifest } = await this.readRemoteManifest(provider);
       onProgress?.(65, "Scanning local files...");
-      const localFiles = await this.scanLocalFiles();
+      const localFiles = await this.scanLocalFiles(
+        undefined,
+        this.isEncryptedSync() ? { skipOversizedBytes: this.getMaxEncryptBytes() } : undefined,
+      );
       onProgress?.(85, "Comparing changes...");
       const revisionCheck = evaluateRemoteRevision(remoteManifest, settings);
 
@@ -1116,6 +1138,7 @@ export class SyncEngine {
         revisionId: null,
         uploadedBlobCount: 0,
         secondaryBackedUp: false,
+        skippedLargeFiles: [],
         reason: "Sync is paused.",
       };
     }
@@ -1127,6 +1150,7 @@ export class SyncEngine {
         revisionId: null,
         uploadedBlobCount: 0,
         secondaryBackedUp: false,
+        skippedLargeFiles: [],
         reason: "No primary provider configured.",
       };
     }
@@ -1145,6 +1169,7 @@ export class SyncEngine {
           revisionId: null,
           uploadedBlobCount: 0,
           secondaryBackedUp: false,
+          skippedLargeFiles: [],
           reason: `GitHub cooldown active: wait ${waitSec}s before syncing again.`,
         };
       }
@@ -1155,12 +1180,18 @@ export class SyncEngine {
     onProgress?.(10, `Checking ${provider.displayName}...`);
     this.setStatus("syncing", `${provider.id === "github" ? "Pushing" : "Syncing"} to ${provider.displayName}...`);
     try {
+      const encryptedSync = this.isEncryptedSync();
+      const maxEncryptBytes = this.getMaxEncryptBytes();
+      const skippedLargeFiles: SkippedLargeFile[] = [];
       const head = await provider.getRemoteHead();
       onProgress?.(12, "Scanning local files...");
       const baseManifest = this.getBaseManifest();
-      const localFiles = await this.scanLocalFiles((done, total) => {
-        onProgress?.(12 + Math.round((done / Math.max(1, total)) * 16), `Scanning ${done}/${total}...`);
-      });
+      const localFiles = await this.scanLocalFiles(
+        (done, total) => {
+          onProgress?.(12 + Math.round((done / Math.max(1, total)) * 16), `Scanning ${done}/${total}...`);
+        },
+        encryptedSync ? { skipOversizedBytes: maxEncryptBytes, outSkipped: skippedLargeFiles } : undefined,
+      );
 
       const existingHeader = head.exists ? await provider.readVaultHeader() : null;
       // Never silently overwrite changes made by another device since our last sync/pull!
@@ -1181,10 +1212,22 @@ export class SyncEngine {
       const retainedObjectIds = new Set<string>();
       const manifestFiles: Record<string, SyncFileEntry> = {};
 
-      const encryptedSync = this.isEncryptedSync();
       const entries = Object.entries(localFiles);
       const total = Math.max(1, entries.length);
       let processed = 0;
+
+      // Preserve any existing remote entry for oversized files skipped before reading.
+      for (const sk of skippedLargeFiles) {
+        const baseEntry = baseManifest?.files[sk.path];
+        if (baseEntry) {
+          manifestFiles[sk.path] = baseEntry;
+          if (baseEntry.segments && baseEntry.segments.length > 0) {
+            for (const seg of baseEntry.segments) retainedObjectIds.add(seg.remoteObjectId);
+          } else {
+            retainedObjectIds.add(baseEntry.remoteObjectId);
+          }
+        }
+      }
 
       // Group existing packed base entries by remoteObjectId so clean packs can be reused untouched.
       const basePackMembers = new Map<string, SyncFileEntry[]>();
@@ -1259,12 +1302,40 @@ export class SyncEngine {
           continue;
         }
         onProgress?.(pct, `Encrypting ${processed}/${entries.length}`);
+        if (encryptedSync && snap.plainSize > maxEncryptBytes) {
+          // Skip oversized file instead of failing the whole push or uploading plaintext!
+          skippedLargeFiles.push({
+            path: logicalPath,
+            sizeBytes: snap.plainSize,
+            operation: "push",
+          });
+          if (baseEntry) {
+            // Preserve any existing remote entry so skipped local files aren't treated as deleted.
+            manifestFiles[logicalPath] = baseEntry;
+            if (baseEntry.segments && baseEntry.segments.length > 0) {
+              for (const seg of baseEntry.segments) retainedObjectIds.add(seg.remoteObjectId);
+            } else {
+              retainedObjectIds.add(baseEntry.remoteObjectId);
+            }
+          }
+          continue;
+        }
         const rawBytes = await this.storage.readBytes(logicalPath);
-        if (encryptedSync && rawBytes.byteLength > MAX_SAFE_ENCRYPT_BYTES) {
-          const mib = (rawBytes.byteLength / (1024 * 1024)).toFixed(1);
-          throw new Error(
-            `"${logicalPath}" is ${mib} MiB (above the 15 MiB safe mobile encryption limit). Use unencrypted backup or move large files/databases out of this vault.`,
-          );
+        if (encryptedSync && rawBytes.byteLength > maxEncryptBytes) {
+          skippedLargeFiles.push({
+            path: logicalPath,
+            sizeBytes: rawBytes.byteLength,
+            operation: "push",
+          });
+          if (baseEntry) {
+            manifestFiles[logicalPath] = baseEntry;
+            if (baseEntry.segments && baseEntry.segments.length > 0) {
+              for (const seg of baseEntry.segments) retainedObjectIds.add(seg.remoteObjectId);
+            } else {
+              retainedObjectIds.add(baseEntry.remoteObjectId);
+            }
+          }
+          continue;
         }
         if (encryptedSync && rawBytes.byteLength > this.packTargetBytes) {
           manifestFiles[logicalPath] = await this.encryptLargeFileIntoSegments(
@@ -1354,6 +1425,7 @@ export class SyncEngine {
       settings.lastSyncedByDeviceId = settings.device.deviceId;
       settings.lastRemoteHeadRefSha = commit.newHeadRefSha;
       pending.pendingLocalChanges = [];
+      pending.skippedLargeFiles = skippedLargeFiles;
       pending.lastError = null;
       pending.lastAttemptAt = manifest.syncedAt;
       await this.persistState();
@@ -1395,6 +1467,7 @@ export class SyncEngine {
         revisionId,
         uploadedBlobCount: Object.keys(newBlobs).length,
         secondaryBackedUp,
+        skippedLargeFiles,
       };
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -1426,19 +1499,20 @@ export class SyncEngine {
     const retainedObjectIds = new Set<string>();
     const backupFiles: Record<string, SyncFileEntry> = {};
 
+    const maxEncryptBytes = this.getMaxEncryptBytes();
     const smallFilesToPack: Array<{ logicalPath: string; snap: LocalFileSnapshot }> = [];
 
     for (const [logicalPath, snap] of Object.entries(localFiles)) {
+      if (this.isEncryptedSync() && snap.plainSize > maxEncryptBytes) {
+        continue;
+      }
       if (this.isEncryptedSync() && snap.plainSize <= this.packThresholdBytes) {
         smallFilesToPack.push({ logicalPath, snap });
         continue;
       }
       const rawBytes = await this.storage.readBytes(logicalPath);
-      if (this.isEncryptedSync() && rawBytes.byteLength > MAX_SAFE_ENCRYPT_BYTES) {
-        const mib = (rawBytes.byteLength / (1024 * 1024)).toFixed(1);
-        throw new Error(
-          `"${logicalPath}" is ${mib} MiB (above the 15 MiB safe mobile encryption limit).`,
-        );
+      if (this.isEncryptedSync() && rawBytes.byteLength > maxEncryptBytes) {
+        continue;
       }
       if (this.isEncryptedSync() && rawBytes.byteLength > this.packTargetBytes) {
         backupFiles[logicalPath] = await this.encryptLargeFileIntoSegments(

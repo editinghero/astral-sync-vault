@@ -157,8 +157,47 @@ export class AstralDashboardView extends ItemView {
     }
 
     if (p.lastError) {
-      const err = statusGroup.createDiv({ cls: "astralsync-warning-banner" });
+      const err = statusGroup.createDiv({ cls: "astralsync-warning-banner astralsync-error-box" });
       err.setText(p.lastError);
+    }
+
+    const skipped = p.skippedLargeFiles ?? [];
+    if (skipped.length > 0) {
+      const limitMiB = Math.max(1, Math.floor(s.maxEncryptFileMiB ?? 15));
+      const hasDecrypt = skipped.some((f) => f.operation === "decrypt");
+      const hasEncOrPush = skipped.some((f) => f.operation === "encrypt" || f.operation === "push");
+      const warn = statusGroup.createDiv({ cls: "astralsync-warning-banner astralsync-error-box" });
+      const title = warn.createDiv({
+        cls: "astralsync-warning-title",
+        text: `${skipped.length} file(s) over ${limitMiB} MiB were skipped`,
+      });
+      void title;
+      const bodyText = hasDecrypt && !hasEncOrPush
+        ? `Still encrypted (not corrupted). Decrypt on Desktop, via scripts/offline-decrypt.mjs, or raise the limit in Settings.`
+        : `Not encrypted or uploaded unencrypted. Reduce file size, move/remove them, or raise the limit in Settings (safe mainly on Desktop; mobile Android/iOS should keep 15 MiB).`;
+      warn.createDiv({ cls: "astralsync-warning-desc", text: bodyText });
+
+      const preview = warn.createDiv({ cls: "astralsync-skipped-list" });
+      for (const f of skipped.slice(0, 5)) {
+        const mib = (f.sizeBytes / (1024 * 1024)).toFixed(1);
+        const item = preview.createDiv({ cls: "astralsync-skipped-item" });
+        item.createDiv({ cls: "astralsync-skipped-path", text: f.path });
+        item.createDiv({ cls: "astralsync-skipped-meta", text: `${mib} MiB (${f.operation})` });
+      }
+      if (skipped.length > 5) {
+        preview.createDiv({
+          cls: "astralsync-skipped-meta",
+          text: `...and ${skipped.length - 5} more file(s).`,
+        });
+      }
+
+      const actions = warn.createDiv({ cls: "astralsync-button-row" });
+      const viewBtn = actions.createEl("button", { text: "View all" });
+      viewBtn.addEventListener("click", () => this.plugin.openSkippedFilesModal());
+      const dismissBtn = actions.createEl("button", { text: "Dismiss" });
+      dismissBtn.addEventListener("click", () => {
+        void this.plugin.dismissSkippedWarnings().finally(() => void this.render());
+      });
     }
 
     // Mode switcher: Edit (purple), Pull, Read-only

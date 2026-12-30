@@ -240,6 +240,7 @@ export interface AstralSyncSettings {
   bootLockoutUntil: number;
   promptStartupMode: boolean;
   idleLockMinutes: number;
+  maxEncryptFileMiB?: number; // default 15 MiB for mobile (Android/iOS) & low-RAM safety
   vaultLocked?: boolean;
   primaryProvider: "github" | "gdrive" | "none";
   secondaryProvider: "github" | "gdrive" | "none";
@@ -254,6 +255,12 @@ export interface AstralSyncSettings {
   paused: boolean;
 }
 
+export interface SkippedLargeFile {
+  path: string;
+  sizeBytes: number;
+  operation: "encrypt" | "decrypt" | "push";
+}
+
 export interface PendingSyncState {
   queuedConflicts: DiffRow[];
   pendingLocalChanges: DiffRow[];
@@ -263,6 +270,7 @@ export interface PendingSyncState {
     appliedAt: string;
     backupPath: string;
   }>;
+  skippedLargeFiles?: SkippedLargeFile[];
   lastError: string | null;
   lastAttemptAt: string | null;
   rateLimitedUntil: number;
@@ -286,7 +294,15 @@ export const DEFAULT_GITHUB_COOLDOWN_SECONDS = 30;
 export const DEFAULT_GDRIVE_POLL_SECONDS = 15;
 export const DEFAULT_KEEP_LAST_COMMITS = 7;
 export const LARGE_REPLACEMENT_DROP_RATIO = 0.4; // >40% shrink or >50% lines changed
-export const MAX_SAFE_ENCRYPT_BYTES = 15 * 1024 * 1024; // 15 MiB safe mobile encryption ceiling
+export const MAX_SAFE_ENCRYPT_BYTES = 15 * 1024 * 1024; // 15 MiB safe mobile (Android/iOS) ceiling
+export const DEFAULT_MAX_ENCRYPT_MIB = 15;
 export const SMALL_FILE_PACK_THRESHOLD_BYTES = 7 * 1024 * 1024; // pack all files <= 7 MiB into 7-8 MiB blocks
 export const PACK_TARGET_BYTES = 7 * 1024 * 1024; // 7 MiB target block size (6-8 MiB range)
 export const PACK_MAX_BYTES = 8 * 1024 * 1024; // 8 MiB hard cap per encrypted block
+
+export function resolveMaxEncryptBytes(maxEncryptFileMiB?: number): number {
+  if (typeof maxEncryptFileMiB !== "number" || !Number.isFinite(maxEncryptFileMiB) || maxEncryptFileMiB <= 0) {
+    return MAX_SAFE_ENCRYPT_BYTES;
+  }
+  return Math.max(1, Math.min(200, Math.floor(maxEncryptFileMiB))) * 1024 * 1024;
+}

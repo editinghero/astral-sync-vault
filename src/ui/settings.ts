@@ -53,6 +53,8 @@ export class AstralSyncSettingTab extends PluginSettingTab {
         return s.promptStartupMode;
       case "idleLockMinutes":
         return s.idleLockMinutes;
+      case "maxEncryptFileMiB":
+        return Math.max(1, Math.floor(s.maxEncryptFileMiB ?? 15));
       case "useSamePasswordForLocks":
         return s.useSamePasswordForLocks;
       case "primaryProvider":
@@ -89,6 +91,10 @@ export class AstralSyncSettingTab extends PluginSettingTab {
         break;
       case "idleLockMinutes":
         s.idleLockMinutes = Math.max(0, Math.floor(Number(value) || 0));
+        await this.plugin.savePluginState();
+        break;
+      case "maxEncryptFileMiB":
+        s.maxEncryptFileMiB = Math.max(1, Math.min(200, Math.floor(Number(value) || 15)));
         await this.plugin.savePluginState();
         break;
       case "useSamePasswordForLocks":
@@ -209,6 +215,18 @@ export class AstralSyncSettingTab extends PluginSettingTab {
                 this.plugin.openSetupWizard();
               }),
             );
+          },
+        },
+        {
+          name: "Max file size for encryption (MiB)",
+          desc: "Default 15 MiB for mobile (Android/iOS) and low-RAM safety because Obsidian loads entire files into memory. On Desktop you can raise it (1-200 MiB). Larger files are skipped with a warning.",
+          control: {
+            type: "number",
+            key: "maxEncryptFileMiB",
+            defaultValue: 15,
+            min: 1,
+            max: 200,
+            step: 1,
           },
         },
         {

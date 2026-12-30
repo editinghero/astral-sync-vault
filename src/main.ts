@@ -14,12 +14,14 @@ import {
   DEFAULT_KDF_MEM_LIMIT,
   DEFAULT_KDF_OPS_LIMIT,
   DEFAULT_KEEP_LAST_COMMITS,
-  MAX_SAFE_ENCRYPT_BYTES,
+  DEFAULT_MAX_ENCRYPT_MIB,
+  resolveMaxEncryptBytes,
   type DiffAction,
   type DiffRow,
   type HttpClient,
   type LockScopeRecord,
   type PersistedPluginState,
+  type SkippedLargeFile,
   type StartupMode,
   type SyncManifest,
   type SyncStatus,
@@ -58,6 +60,7 @@ import {
   PendingListModal,
   ProgressModal,
   SetupWizardModal,
+  SkippedFilesModal,
   WarningsModal,
 } from "./ui/modals";
 import {
@@ -132,6 +135,7 @@ function createDefaultState(deviceId: string): PersistedPluginState {
       bootLockoutUntil: 0,
       promptStartupMode: true,
       idleLockMinutes: 0,
+      maxEncryptFileMiB: DEFAULT_MAX_ENCRYPT_MIB,
       vaultLocked: false,
       primaryProvider: "github",
       secondaryProvider: "gdrive",
@@ -172,6 +176,7 @@ function createDefaultState(deviceId: string): PersistedPluginState {
       queuedConflicts: [],
       pendingLocalChanges: [],
       lastAutoApplied: [],
+      skippedLargeFiles: [],
       lastError: null,
       lastAttemptAt: null,
       rateLimitedUntil: 0,
@@ -315,7 +320,7 @@ export default class AstralSyncPlugin extends Plugin {
             if (this.syncEngine.getStartupMode() === "read-only") {
               await this.enforceReadOnlyViews();
             }
-            if (file.stat.size > MAX_SAFE_ENCRYPT_BYTES) {
+            if (file.stat.size > this.getMaxEncryptBytes()) {
               return;
             }
             const bytes = await this.storage.readBytes(file.path);
@@ -845,6 +850,26 @@ export default class AstralSyncPlugin extends Plugin {
     };
     appWithSetting.setting?.open();
     appWithSetting.setting?.openTabById("astralsync");
+  }
+
+  getMaxEncryptBytes(): number {
+    return resolveMaxEncryptBytes(this.state.settings.maxEncryptFileMiB);
+  }
+
+  getMaxEncryptMiB(): number {
+    return Math.round(this.getMaxEncryptBytes() / (1024 * 1024));
+  }
+
+  openSkippedFilesModal(): void {
+    const skipped = this.state.pending.skippedLargeFiles ?? [];
+    if (skipped.length === 0) return;
+    new SkippedFilesModal(this.app, skipped, this.getMaxEncryptMiB()).open();
+  }
+
+  async dismissSkippedWarnings(): Promise<void> {
+    this.state.pending.skippedLargeFiles = [];
+    await this.savePluginState();
+    this.refreshDashboards();
   }
 
   openWarningsModal(): void {
@@ -1429,9 +1454,10 @@ export default class AstralSyncPlugin extends Plugin {
       const targetFiles = (await this.storage.listVaultFiles()).filter(
         (f) => !shouldIgnoreVaultPath(f, cfg),
       );
+      const maxEncryptBytes = this.getMaxEncryptBytes();
       const total = Math.max(1, targetFiles.length);
       let encryptedCount = 0;
-      const skippedLarge: string[] = [];
+      const skippedLarge: SkippedLargeFile[] = [];
       const failedFiles: string[] = [];
 
       for (let i = 0; i < targetFiles.length; i++) {
@@ -1441,13 +1467,13 @@ export default class AstralSyncPlugin extends Plugin {
         await new Promise((r) => window.setTimeout(r, 0));
 
         const abstract = this.app.vault.getAbstractFileByPath(filePath);
-        if (abstract instanceof TFile && abstract.stat.size > MAX_SAFE_ENCRYPT_BYTES) {
-          skippedLarge.push(filePath);
+        if (abstract instanceof TFile && abstract.stat.size > maxEncryptBytes) {
+          skippedLarge.push({ path: filePath, sizeBytes: abstract.stat.size, operation: "encrypt" });
           continue;
         }
         const raw = await this.storage.readBytes(filePath);
-        if (raw.byteLength > MAX_SAFE_ENCRYPT_BYTES) {
-          skippedLarge.push(filePath);
+        if (raw.byteLength > maxEncryptBytes) {
+          skippedLarge.push({ path: filePath, sizeBytes: raw.byteLength, operation: "encrypt" });
           continue;
         }
         const det = detectLockStateFromBytes(filePath, raw);
@@ -1486,6 +1512,7 @@ export default class AstralSyncPlugin extends Plugin {
       this.state.settings.vaultLocked = true;
       this.state.sessionActiveUnlocked = false;
       this.state.sessionUnlockedAt = null;
+      this.state.pending.skippedLargeFiles = skippedLarge;
       this.detachAllLockedMarkdownViews();
       await this.savePluginState();
       this.refreshLockedViews();
@@ -1494,7 +1521,7 @@ export default class AstralSyncPlugin extends Plugin {
 
       const notes = [`Vault locked (${encryptedCount} file(s) encrypted).`];
       if (skippedLarge.length > 0) {
-        notes.push(`Skipped ${skippedLarge.length} file(s) over 15 MiB (kept unencrypted).`);
+        notes.push(`Skipped ${skippedLarge.length} file(s) over ${this.getMaxEncryptMiB()} MiB.`);
       }
       if (failedFiles.length > 0) {
         notes.push(`Failed ${failedFiles.length}: ${failedFiles[0]}`);
@@ -1509,6 +1536,9 @@ export default class AstralSyncPlugin extends Plugin {
 
     if (opts?.openMasterPageAfter) {
       this.openMasterPasswordPage({ showModeStep: false });
+    }
+    if ((this.state.pending.skippedLargeFiles ?? []).length > 0 && !opts?.openMasterPageAfter) {
+      this.openSkippedFilesModal();
     }
   }
 
@@ -1555,15 +1585,22 @@ export default class AstralSyncPlugin extends Plugin {
     const allFiles = (await this.storage.listVaultFiles()).filter(
       (f) => !shouldIgnoreVaultPath(f, cfg),
     );
+    const maxEncryptBytes = this.getMaxEncryptBytes();
+    const skippedDecrypt: SkippedLargeFile[] = [];
     const matching: Array<{ path: string; scopeId: string }> = [];
     for (const filePath of allFiles) {
       const abstract = this.app.vault.getAbstractFileByPath(filePath);
-      if (abstract instanceof TFile && abstract.stat.size > MAX_SAFE_ENCRYPT_BYTES + 2 * 1024 * 1024) {
+      if (abstract instanceof TFile && abstract.stat.size > maxEncryptBytes + 2 * 1024 * 1024) {
+        skippedDecrypt.push({ path: filePath, sizeBytes: abstract.stat.size, operation: "decrypt" });
         continue;
       }
       const raw = await this.storage.readBytes(filePath);
       const det = detectLockStateFromBytes(filePath, raw);
       if (det.lockState === "locked" && det.scopeId && unlockedVaultScopeIds.has(det.scopeId)) {
+        if (raw.byteLength > maxEncryptBytes + 2 * 1024 * 1024) {
+          skippedDecrypt.push({ path: filePath, sizeBytes: raw.byteLength, operation: "decrypt" });
+          continue;
+        }
         matching.push({ path: filePath, scopeId: det.scopeId });
       }
     }
@@ -1596,6 +1633,7 @@ export default class AstralSyncPlugin extends Plugin {
     }
 
     this.sessionMainPassword = password;
+    this.state.pending.skippedLargeFiles = skippedDecrypt;
     this.state.settings.vaultLocked = failedByScope.size > 0;
     await this.markSessionLockState(false);
 
@@ -1612,6 +1650,9 @@ export default class AstralSyncPlugin extends Plugin {
       new Notice("Some vault files could not be decrypted. Check backup and password.", 7000);
     } else if (matching.length > 0) {
       new Notice(`Vault unlocked (${matching.length} file(s) decrypted).`);
+    }
+    if (skippedDecrypt.length > 0) {
+      this.openSkippedFilesModal();
     }
     return { ok: true };
   }
@@ -1668,21 +1709,22 @@ export default class AstralSyncPlugin extends Plugin {
     await this.savePluginState();
     const allFiles = await this.storage.listVaultFiles();
     const cfg = this.getConfigDir();
+    const maxEncryptBytes = this.getMaxEncryptBytes();
     let encryptedCount = 0;
-    const skippedLarge: string[] = [];
+    const skippedLarge: SkippedLargeFile[] = [];
     const failedFiles: string[] = [];
     try {
       for (const filePath of allFiles) {
         if (shouldIgnoreVaultPath(filePath, cfg)) continue;
         if (!isPathWithinScope(filePath, scope)) continue;
         const abstract = this.app.vault.getAbstractFileByPath(filePath);
-        if (abstract instanceof TFile && abstract.stat.size > MAX_SAFE_ENCRYPT_BYTES) {
-          skippedLarge.push(filePath);
+        if (abstract instanceof TFile && abstract.stat.size > maxEncryptBytes) {
+          skippedLarge.push({ path: filePath, sizeBytes: abstract.stat.size, operation: "encrypt" });
           continue;
         }
         const raw = await this.storage.readBytes(filePath);
-        if (raw.byteLength > MAX_SAFE_ENCRYPT_BYTES) {
-          skippedLarge.push(filePath);
+        if (raw.byteLength > maxEncryptBytes) {
+          skippedLarge.push({ path: filePath, sizeBytes: raw.byteLength, operation: "encrypt" });
           continue;
         }
         const det = detectLockStateFromBytes(filePath, raw);
@@ -1721,6 +1763,7 @@ export default class AstralSyncPlugin extends Plugin {
     }
 
     // Immediately lock the scope, close any open tabs inside it, and mask File Explorer!
+    this.state.pending.skippedLargeFiles = skippedLarge;
     this.lockManager.lockScope(scope.scopeId);
     this.detachOpenViewsForScope(scope);
     await this.savePluginState();
@@ -1728,12 +1771,15 @@ export default class AstralSyncPlugin extends Plugin {
     this.updateStatusBar(this.syncEngine.getStatus());
     const notes: string[] = [`Locked ${encryptedCount} file(s) under ${label}.`];
     if (skippedLarge.length > 0) {
-      notes.push(`Skipped ${skippedLarge.length} file(s) over 15 MiB (kept unencrypted).`);
+      notes.push(`Skipped ${skippedLarge.length} file(s) over ${this.getMaxEncryptMiB()} MiB (kept unencrypted).`);
     }
     if (failedFiles.length > 0) {
       notes.push(`Failed ${failedFiles.length}: ${failedFiles[0]}`);
     }
     new Notice(notes.join(" "), skippedLarge.length > 0 || failedFiles.length > 0 ? 8000 : 4000);
+    if (skippedLarge.length > 0) {
+      this.openSkippedFilesModal();
+    }
   }
 
   async promptUnlockFile(logicalPath: string): Promise<boolean> {
@@ -1876,9 +1922,12 @@ export default class AstralSyncPlugin extends Plugin {
           this.setProgress(false, res.pushed ? 100 : 0, res.pushed ? "Push complete" : "");
           new Notice(
             res.pushed
-              ? `Pushed ${res.uploadedBlobCount} file(s).`
+              ? `Pushed ${res.uploadedBlobCount} block(s).${res.skippedLargeFiles.length > 0 ? ` Skipped ${res.skippedLargeFiles.length} oversized file(s).` : ""}`
               : res.reason ?? "Push skipped.",
           );
+          if (res.skippedLargeFiles.length > 0) {
+            this.openSkippedFilesModal();
+          }
         } catch (err) {
           this.setProgress(false, 0, "");
           new Notice(`Push failed: ${err instanceof Error ? err.message : String(err)}`);
@@ -1916,9 +1965,12 @@ export default class AstralSyncPlugin extends Plugin {
       );
       new Notice(
         res.pushed
-          ? `${verb} complete: ${res.uploadedBlobCount} file(s) uploaded.`
+          ? `${verb} complete: ${res.uploadedBlobCount} block(s) uploaded.${res.skippedLargeFiles.length > 0 ? ` Skipped ${res.skippedLargeFiles.length} oversized file(s).` : ""}`
           : res.reason ?? `${verb} skipped.`,
       );
+      if (res.skippedLargeFiles.length > 0) {
+        this.openSkippedFilesModal();
+      }
     } catch (err) {
       this.setProgress(false, 0, "");
       new Notice(`${verb} failed: ${err instanceof Error ? err.message : String(err)}`);

@@ -37,6 +37,12 @@ export class ObsidianVaultStorage implements VaultStorage {
     return this.app.vault.adapter.exists(normalizeVaultPath(logicalPath));
   }
 
+  async getFileSize(logicalPath: string): Promise<number> {
+    const norm = normalizeVaultPath(logicalPath);
+    const stat = await this.app.vault.adapter.stat(norm);
+    return stat?.size ?? -1;
+  }
+
   async readBytes(logicalPath: string): Promise<Uint8Array> {
     const norm = normalizeVaultPath(logicalPath);
     const buf = await this.app.vault.adapter.readBinary(norm);

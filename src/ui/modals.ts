@@ -4,6 +4,7 @@ import type {
   DiffRow,
   HttpClient,
   RemoteCommitSummary,
+  SkippedLargeFile,
   SyncManifest,
 } from "../types";
 import {
@@ -729,6 +730,63 @@ export class CommitPickerModal extends Modal {
         this.onPick(c.sha);
       });
     });
+  }
+
+  override onClose(): void {
+    this.contentEl.empty();
+  }
+}
+
+export class SkippedFilesModal extends Modal {
+  private readonly files: SkippedLargeFile[];
+  private readonly limitMiB: number;
+
+  constructor(app: App, files: SkippedLargeFile[], limitMiB: number) {
+    super(app);
+    this.files = files;
+    this.limitMiB = limitMiB;
+  }
+
+  override onOpen(): void {
+    makeKeyboardSafeModal(this);
+    const { contentEl } = this;
+    contentEl.empty();
+    contentEl.createEl("h2", {
+      text: `Skipped ${this.files.length} file(s) over ${this.limitMiB} MiB`,
+    });
+
+    const hasEncryptOrPush = this.files.some(
+      (f) => f.operation === "encrypt" || f.operation === "push",
+    );
+    const hasDecrypt = this.files.some((f) => f.operation === "decrypt");
+
+    if (hasEncryptOrPush) {
+      const box = contentEl.createDiv({ cls: "astralsync-warning-banner" });
+      box.setText(
+        `Files larger than ${this.limitMiB} MiB were skipped so the run could finish (they were NOT encrypted or uploaded unencrypted). Reduce file size, move/remove them, or raise the limit in Settings (safe mainly on Desktop; mobile Android/iOS and low-RAM devices should keep 15 MiB).`,
+      );
+    }
+    if (hasDecrypt) {
+      const box = contentEl.createDiv({ cls: "astralsync-warning-banner" });
+      box.setText(
+        `Encrypted files larger than ${this.limitMiB} MiB were skipped to protect memory. They are still encrypted (NOT corrupted). Decrypt them on Desktop, via scripts/offline-decrypt.mjs, or raise the limit in Settings.`,
+      );
+    }
+
+    const list = contentEl.createDiv({ cls: "astralsync-skipped-list" });
+    for (const f of this.files) {
+      const row = list.createDiv({ cls: "astralsync-skipped-item" });
+      row.createDiv({ cls: "astralsync-skipped-path", text: f.path });
+      const mib = (f.sizeBytes / (1024 * 1024)).toFixed(1);
+      row.createDiv({
+        cls: "astralsync-skipped-meta",
+        text: `${mib} MiB - skipped (${f.operation})`,
+      });
+    }
+
+    const btnRow = contentEl.createDiv({ cls: "astralsync-button-row" });
+    const closeBtn = btnRow.createEl("button", { text: "Close", cls: "mod-cta" });
+    closeBtn.addEventListener("click", () => this.close());
   }
 
   override onClose(): void {
