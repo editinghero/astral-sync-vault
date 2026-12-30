@@ -1,22 +1,36 @@
 # AstralSync
 
-Encrypted backup and optional local locking for Obsidian (desktop and mobile). Uses Argon2id and XChaCha20-Poly1305-IETF (`libsodium-wrappers-sumo`) with your own GitHub or Google Drive account. No AstralSync servers, telemetry, or subscriptions.
+Private journaling for Obsidian. Lock your notes with a password and back them up, encrypted, to **your own** GitHub or Google Drive. No AstralSync servers, telemetry or subscriptions.
 
-> Status: early prototype. It has not had an independent security review. Test locking, syncing, restore, and offline recovery on a throwaway vault before using it for important notes.
+> **Early release.** Not independently security audited. Tested on Android; desktop testing is still in progress and iOS is untested. Try it on a spare vault first. **Forgotten passwords cannot be recovered.**
 
-> mobile testest properly evey settings work and mobile layout is not broken pc still left to check
-> Ios not checked yet.
+| Home | Locks | Unlock |
+|---|---|---|
+| ![Home](docs/screenshots/1-home.png) | ![Locks](docs/screenshots/2-locks.png) | ![Unlock](docs/screenshots/3-unlock.png) |
 
-## Who It Is For (Example Use Cases)
+| Sync | GitHub |
+|---|---|
+| ![Sync](docs/screenshots/4-sync.png) | ![GitHub](docs/screenshots/5-github.png) |
 
-AstralSync is designed for **small vaults, journaling, and private notes** — not very large projects.
+## What you can do
 
-- **200-300 MB journal or vault (phone + PC):** Keep notes, photos, and short videos etc **each individual file is under 15 MiB**. Keep your active vault **unlocked locally** for fast daily writing; AstralSync encrypts and backs everything up when you tap **Push**.
+- **Lock** a note, folder or the whole vault, with the master password or a separate one.
+- **Write at normal speed** while unlocked. Nothing is encrypted until you lock or back up.
+- **Back up** to a private GitHub repo or Google Drive, and review differences before applying changes.
+- **Recover offline** from an exported archive, without Obsidian.
 
-- **Or Multi-vault workflow:** Keep separate vaults such as `2025`, `2026`, monthly, or weekly vaults. When you finish one and plan to close it for a long time, tap **Lock** to encrypt its files on disk while keeping your active daily vault unlocked for speed. *You can lock and unlock anytime*, though locking large vaults is slow on mobile (*like teasted with a 500mb vault takes 30sec on mid range mobile phone and 9sec on s22ultra*,) so avoid locking big vaults if you use them daily.
+## Quick start
 
-  
-- **Larger projects (PC / Windows only):** If you only use Windows/PC and do not sync to a phone, larger vaults are practical because PC encrypts and decrypts much faster than Android/iOS. The default **15 MiB per-file limit** still applies unless you raise it in Settings on Desktop.
+1. Install **AstralSync** from **Settings > Community plugins > Browse**.
+2. In the setup wizard, choose **GitHub**, **Google Drive** or **Local only**.
+3. Choose encrypted or unencrypted backup. For encrypted, set a master password and keep it safe.
+4. Tap **Push** (GitHub) or **Sync now** (Google Drive) for your first backup.
+
+Step-by-step token and OAuth instructions: [Setup Guide](docs/SETUP_GUIDE.md).
+
+## Is it right for you?
+
+It suits journals and small or medium vaults (around 200-300 MB). Each file can be up to **15 MiB** by default (adjustable on desktop). Locking large vaults is slow on phones: a 500 MB test took about 30 s on a mid-range phone and 9 s on an S22 Ultra. For long-term storage, consider one vault per year and lock the finished ones.
 
 ## How It Works
 
@@ -27,23 +41,12 @@ AstralSync is designed for **small vaults, journaling, and private notes** — n
 - **First-time restore:** When Setup connects to a repo with an existing vault, it verifies your master password and lets you **restore the full vault** or **only themes, plugins, and settings** (without copying vault paths or workspace files). Setup never uploads files automatically.
 - **Oversized files:** Files above the limit (default `15 MiB` for Android/iOS and low-RAM safety; overridable `1-200 MiB` in Settings for Desktop) are skipped without canceling Push, Lock, or Unlock, never uploaded unencrypted, and listed in a warning box and modal.
 
-## Installation
+## Manual installation
 
-Once listed in the Obsidian directory, install from **Settings > Community plugins > Browse**.
-
-Manual install:
 
 1. Download `manifest.json`, `main.js`, and `styles.css`.
 2. Copy them into `<your-vault>/.obsidian/plugins/astralsync/` (or your custom config folder).
 3. Enable **AstralSync** in **Settings > Community plugins**.
-
-## Quick Start
-
-1. Follow the 3-step setup wizard: pick **GitHub**, **Google Drive**, or **Local only**.
-2. Choose **Use encrypted backup** (sets a master password) or **Not encrypted**.
-3. If an existing vault is detected, enter your master password and choose **Restore full vault**, **Themes, plugins & settings only**, or **Do not restore**. Otherwise tap **Finish** and press **Push** manually on Home when ready.
-
-Full instructions are in [docs/SETUP_GUIDE.md](docs/SETUP_GUIDE.md).
 
 ## Network Endpoints and Permissions
 

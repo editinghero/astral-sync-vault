@@ -90,9 +90,9 @@ Because AstralSync has no central servers or shared API keys, you connect your o
 - **Access blocked (403):** verify your Gmail address is added under **Audience / Test users** and **Google Drive API** is enabled.
 - **`redirect_uri_mismatch`:** for a **Web application** client, confirm `http://127.0.0.1:53682/callback` is listed exactly under **Authorized redirect URIs** (no trailing slash).
 - **Token stops working after 7 days:** expected when the Google Cloud app is left in **Testing** mode; sign in again or publish the app.
-- **Optional secondary backup:** defaults to **None**. Under **Settings > Sync provider > Backup provider**, choose **Google Drive** (when primary is GitHub) or **GitHub** (when primary is Google Drive) to automatically push a one-way backup after each primary Push/Sync. Both directions support encrypted and unencrypted modes.
+- **Optional secondary backup:** defaults to **None**. Under **Settings > Sync provider > Backup provider**, choose **Google Drive** (when primary is GitHub) or **GitHub** (when primary is Google Drive) for a one-way backup, which runs only when you tap Push or Sync now. Both directions support encrypted and unencrypted modes.
 
-When Google Drive is set as primary in **Edit** mode, it polls roughly every 15 seconds using `changes.list`, auto-applies non-conflicting additions/edits after saving a backup, and queues conflicts for review. All uploads use Drive's resumable upload endpoint for reliability across Desktop and Mobile.
+When Google Drive is set as primary in **Edit** mode, it polls roughly every 30 seconds using `changes.list`, auto-applies non-conflicting additions/edits after saving a backup, and queues conflicts for review. All uploads use Drive's resumable upload endpoint for reliability across Desktop and Mobile.
 
 ## 5. Manual Locking, Passwords, and Oversized Files
 
