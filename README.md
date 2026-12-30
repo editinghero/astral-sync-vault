@@ -18,6 +18,7 @@ Private journaling for Obsidian. Lock your notes with a password and back them u
 - **Write at normal speed** while unlocked. Nothing is encrypted until you lock or back up.
 - **Back up** to a private GitHub repo or Google Drive, and review differences before applying changes.
 - **Recover offline** from an exported archive, without Obsidian.
+- **Backup Full Vault** all the setting plugin and configuration, with easy restore option 
 
 ## Quick start
 
