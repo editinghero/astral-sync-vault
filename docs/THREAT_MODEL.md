@@ -5,7 +5,7 @@ AstralSync has not had an independent security audit. Treat it as an early proto
 ## What Is Protected
 
 - Contents of locally locked notes, folders, vaults, and attachments on disk (`ASENC` v1, Argon2id + XChaCha20-Poly1305-IETF).
-- Contents of every uploaded file (locked and unlocked) when encrypted backup is enabled.
+- Contents of every uploaded file (locked and unlocked) when encrypted backup is enabled. Files that are both locally locked and uploaded with encrypted backup get **two independent encryption layers** (`sync-blob` wrapping `lock-payload`). Using a separate custom password for locked items keeps them unreadable even if the master sync password is compromised (reusing the same password for both does not add offline brute-force resistance).
 - Remote filenames, folder layout, device IDs/names, revision metadata, and lock keyring inside encrypted sync manifests.
 - Passwords and raw data encryption keys (never written to disk or synced; only salts, KDF parameters, and wrapped DEKs are stored).
 

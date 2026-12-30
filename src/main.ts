@@ -1105,54 +1105,159 @@ export default class AstralSyncPlugin extends Plugin {
       return;
     }
     const scope = this.lockManager.getScope(scopeId);
-    if (!scope) return;
+    if (!scope) {
+      new Notice("Lock entry was already removed.");
+      return;
+    }
+    const label = this.lockManager.getScopeDisplayLabel(scope);
     const confirmed = await new Promise<boolean>((resolve) => {
       new ConfirmDestructiveModal(this.app, {
         title: "Remove lock (decrypt to normal files)",
         message:
-          "Files encrypted under this lock will be decrypted back to normal readable files on disk. Encrypted backups are saved first.",
+          `Files encrypted under "${label}" will be decrypted back to normal readable files on disk. Encrypted backups are saved first.`,
         onConfirm: resolve,
       }).open();
     });
     if (!confirmed) return;
-    const allFiles = await this.storage.listVaultFiles();
+
+    // Give the closing confirmation modal a tick to settle on mobile before scanning or prompting.
+    if (Platform.isMobile) {
+      await new Promise((r) => window.setTimeout(r, 60));
+    }
+
     const cfg = this.getConfigDir();
+    const maxEncryptBytes = this.getMaxEncryptBytes();
+    const skippedLarge: SkippedLargeFile[] = [];
     const matchingEncrypted: string[] = [];
-    for (const filePath of allFiles) {
-      if (shouldIgnoreVaultPath(filePath, cfg)) continue;
-      const raw = await this.storage.readBytes(filePath);
-      const det = detectLockStateFromBytes(filePath, raw);
-      if (det.lockState === "locked" && det.scopeId === scopeId) {
-        matchingEncrypted.push(filePath);
+    const scanModal = new ProgressModal(this.app, "Removing lock");
+    scanModal.open();
+    scanModal.update(5, "Scanning files for this lock...");
+
+    try {
+      const candidates =
+        scope.scopeType === "note"
+          ? [normalizeVaultPath(scope.targetPath)]
+          : (await this.storage.listVaultFiles()).filter(
+              (fp) => !shouldIgnoreVaultPath(fp, cfg) && isPathWithinScope(fp, scope),
+            );
+
+      const scanTotal = Math.max(1, candidates.length);
+      for (let i = 0; i < candidates.length; i++) {
+        const filePath = candidates[i];
+        scanModal.update(
+          5 + Math.round(((i + 1) / scanTotal) * 25),
+          `Checking ${i + 1}/${candidates.length}...`,
+        );
+        if (i === 0 || (i + 1) % 10 === 0) {
+          await new Promise((r) => window.setTimeout(r, 0));
+        }
+        if (!(await this.storage.exists(filePath))) continue;
+        const abstract = this.app.vault.getAbstractFileByPath(filePath);
+        if (abstract instanceof TFile && abstract.stat.size > maxEncryptBytes + 2 * 1024 * 1024) {
+          skippedLarge.push({ path: filePath, sizeBytes: abstract.stat.size, operation: "decrypt" });
+          continue;
+        }
+        const raw = await this.storage.readBytes(filePath);
+        const det = detectLockStateFromBytes(filePath, raw);
+        if (det.lockState === "locked" && det.scopeId === scopeId) {
+          if (raw.byteLength > maxEncryptBytes + 2 * 1024 * 1024) {
+            skippedLarge.push({ path: filePath, sizeBytes: raw.byteLength, operation: "decrypt" });
+            continue;
+          }
+          matchingEncrypted.push(filePath);
+        }
       }
+
+      if (matchingEncrypted.length > 0 && !this.lockManager.isScopeUnlocked(scopeId)) {
+        // Close progress modal temporarily while prompting for the password so modals never stack!
+        scanModal.finish();
+        let unlocked = false;
+        if (this.sessionMainPassword && this.state.settings.useSamePasswordForLocks) {
+          try {
+            await this.lockManager.unlockScope(scopeId, this.sessionMainPassword);
+            unlocked = true;
+          } catch {
+            // Custom password or different key -> prompt user below
+          }
+        }
+        if (!unlocked) {
+          const ok = await this.promptUnlockScope(scopeId, label);
+          if (!ok) return;
+        }
+        scanModal.open();
+      }
+
+      let count = 0;
+      const failedFiles: string[] = [];
+      const decTotal = Math.max(1, matchingEncrypted.length);
+      for (let i = 0; i < matchingEncrypted.length; i++) {
+        const filePath = matchingEncrypted[i];
+        scanModal.update(
+          30 + Math.round(((i + 1) / decTotal) * 65),
+          `Decrypting ${i + 1}/${matchingEncrypted.length}...`,
+        );
+        await new Promise((r) => window.setTimeout(r, 0));
+        try {
+          const raw = await this.storage.readBytes(filePath);
+          try {
+            await this.storage.backupFile(filePath, "pre-unlock-remove", raw);
+          } catch {
+            // Continue decrypting even if backup path hits a filesystem/name limit on mobile
+          }
+          const dec = await this.lockManager.decryptFileBytesInMemory(filePath, raw);
+          try {
+            await this.storage.writeBytes(filePath, dec.plaintext);
+            count++;
+          } finally {
+            zeroBytes(dec.plaintext);
+          }
+        } catch (err) {
+          failedFiles.push(`${filePath} (${err instanceof Error ? err.message : String(err)})`);
+        }
+      }
+
+      scanModal.update(98, "Updating lock records...");
+      if (failedFiles.length === 0 && skippedLarge.length === 0) {
+        this.lockManager.removeScope(scopeId);
+        if (scope.scopeType === "vault") {
+          this.state.settings.vaultLocked = false;
+        }
+      }
+      this.state.pending.skippedLargeFiles = skippedLarge;
+      await this.savePluginState();
+      this.refreshLockedViews();
+      this.updateStatusBar(this.syncEngine.getStatus());
+      scanModal.update(100, "Done");
+
+      if (failedFiles.length > 0) {
+        new Notice(
+          `Decrypted ${count} file(s), but ${failedFiles.length} failed (lock kept so nothing is orphaned): ${failedFiles[0]}`,
+          8000,
+        );
+      } else if (skippedLarge.length > 0) {
+        new Notice(
+          `Decrypted ${count} file(s). Skipped ${skippedLarge.length} oversized encrypted file(s); lock kept intact.`,
+          8000,
+        );
+      } else {
+        new Notice(
+          count > 0
+            ? `Removed lock from ${count} file(s). Backups saved.`
+            : "Removed stale lock entry (no encrypted files left for it).",
+        );
+      }
+    } catch (err) {
+      new Notice(
+        `Remove lock failed: ${err instanceof Error ? err.message : String(err)}`,
+        8000,
+      );
+    } finally {
+      scanModal.finish();
     }
 
-    if (matchingEncrypted.length > 0 && !this.lockManager.isScopeUnlocked(scopeId)) {
-      const ok = await this.promptUnlockScope(scopeId, scope.scopeType);
-      if (!ok) return;
+    if (skippedLarge.length > 0) {
+      this.openSkippedFilesModal();
     }
-
-    let count = 0;
-    for (const filePath of matchingEncrypted) {
-      const raw = await this.storage.readBytes(filePath);
-      await this.storage.backupFile(filePath, "pre-unlock-remove", raw);
-      const dec = await this.lockManager.decryptFileBytesInMemory(filePath, raw);
-      try {
-        await this.storage.writeBytes(filePath, dec.plaintext);
-        count++;
-      } finally {
-        zeroBytes(dec.plaintext);
-      }
-    }
-    this.lockManager.removeScope(scopeId);
-    await this.savePluginState();
-    this.refreshLockedViews();
-    this.updateStatusBar(this.syncEngine.getStatus());
-    new Notice(
-      count > 0
-        ? `Removed lock from ${count} file(s). Backups saved.`
-        : "Removed stale lock entry (no encrypted files left for it).",
-    );
   }
 
   private registerCommands(): void {
@@ -1283,6 +1388,19 @@ export default class AstralSyncPlugin extends Plugin {
                 .setTitle("Remove lock")
                 .setIcon("unlock")
                 .onClick(() => void this.removeLockScopeWithBackup(existingScope.scopeId)),
+            );
+          } else if (existingScope && existingScope.scopeType === "folder") {
+            menu.addItem((item) =>
+              item
+                .setTitle("Remove folder lock")
+                .setIcon("unlock")
+                .onClick(() => void this.removeLockScopeWithBackup(existingScope.scopeId)),
+            );
+            menu.addItem((item) =>
+              item
+                .setTitle("Lock note (custom password)")
+                .setIcon("lock")
+                .onClick(() => void this.lockTarget("note", abstractFile.path)),
             );
           } else {
             menu.addItem((item) =>

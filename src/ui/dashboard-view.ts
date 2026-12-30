@@ -371,7 +371,12 @@ export class AstralDashboardView extends ItemView {
               .setDestructive()
               .setDisabled(isReadOnly)
               .onClick(() => {
-                void this.plugin.removeLockScopeWithBackup(scope.scopeId).finally(() => void this.render());
+                void this.plugin
+                  .removeLockScopeWithBackup(scope.scopeId)
+                  .catch((err) => {
+                    new Notice(`Remove lock failed: ${err instanceof Error ? err.message : String(err)}`, 8000);
+                  })
+                  .finally(() => void this.render());
               }),
           );
       }

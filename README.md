@@ -9,17 +9,14 @@ Encrypted backup and optional local locking for Obsidian (desktop and mobile). U
 AstralSync is designed for **small vaults, journaling, and private notes** — not very large projects.
 
 - **200-300 MB journal vault (phone + PC):** Keep notes, photos, and short videos together as long as **each individual file is under 15 MiB**. Keep your active vault **unlocked locally** for fast daily writing; AstralSync encrypts and backs everything up when you tap **Push**.
-- **Multi-vault workflow:** Keep one vault for example, `2025` and `2026` or `monthly` of `weekly`). When you finish and plan to close it for a long time, tap **Lock** to encrypt its files on disk while keeping your current daily vault unlocked for speed.
-` You can definitely local and unlock anytime but its alow on mobile so recommend to not lock large or big vault if using daily `
-
+- **Multi-vault workflow:** Keep separate vaults such as `2025`, `2026`, monthly, or weekly vaults. When you finish one and plan to close it for a long time, tap **Lock** to encrypt its files on disk while keeping your active daily vault unlocked for speed. You can lock and unlock anytime, though locking large vaults is slow on mobile, so avoid locking big vaults if you use them daily.
 - **Larger projects (PC / Windows only):** If you only use Windows/PC and do not sync to a phone, larger vaults are practical because PC encrypts and decrypts much faster than Android/iOS. The default **15 MiB per-file limit** still applies unless you raise it in Settings on Desktop.
 
 ## How It Works
 
 - **Unlocked locally = fast:** Normal editing runs with zero encryption overhead. The master password page does **not** appear on launch unless the vault is locked (or you turn on the optional **screen lock** toggle in Settings).
-  
-- **Manual Lock / Unlock:** Tap **Lock** on **AstralSync Home** to encrypt notes and attachments on disk with a live progress bar(with full vault setting and theme plugin and all) There are no background or idle auto-lock timers. When locked, the closeable master password page appears on launch
-
+- **Manual Lock / Unlock:** Tap **Lock** on **AstralSync Home** to encrypt notes and attachments on disk with a live progress bar (Obsidian settings, themes, and plugins in `.obsidian/` are **never** encrypted locally so Obsidian keeps working — they are backed up encrypted on **Push**). There are no background or idle auto-lock timers. When locked, the closeable master password page appears on launch (3 tries, then a 1-minute lockout) and decrypts files back with a live progress bar.
+- **Two-layer encryption (locked + encrypted backup):** When a note, folder, or vault is **locked** locally (`lock-payload`) and uploaded with **encrypted backup** enabled (`sync-blob`), the remote copy is wrapped in **two independent Argon2id + XChaCha20-Poly1305-IETF layers** with remote filenames hidden inside the encrypted manifest. Use a **separate custom password** on locked items for strongest protection — even someone with your master sync password cannot read them. (If both layers share the same password, guessing that one password unlocks both.)
 - **Full vault backup:** **Push** encrypts vault files plus safe Obsidian config (`app.json`, appearance, themes, snippets, and other plugins) into `7-8 MiB` `ASPK` + `ASENC` blocks (files `> 7 MiB` split into segments). AstralSync's own folder (`plugins/astralsync/`), workspace layouts, caches, and vault paths are always excluded. Later **Push** runs upload only new or changed files.
 - **First-time restore:** When Setup connects to a repo with an existing vault, it verifies your master password and lets you **restore the full vault** or **only themes, plugins, and settings** (without copying vault paths or workspace files). Setup never uploads files automatically.
 - **Oversized files:** Files above the limit (default `15 MiB` for Android/iOS and low-RAM safety; overridable `1-200 MiB` in Settings for Desktop) are skipped without canceling Push, Lock, or Unlock, never uploaded unencrypted, and listed in a warning box and modal.
