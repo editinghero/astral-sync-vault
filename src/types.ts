@@ -85,15 +85,22 @@ export interface DeviceInfo {
   deviceName: string;
 }
 
+export interface SyncFileSegment {
+  remoteObjectId: string; // opaque obj/<32-hex>.asb (<= 8 MiB encrypted block)
+  offset: number; // byte offset inside decrypted block payload
+  length: number; // byte length of this segment
+}
+
 export interface SyncFileEntry {
   logicalPath: string;
-  remoteObjectId: string; // opaque obj/<32-hex>.asb (single-file blob or multi-file pack block)
+  remoteObjectId: string; // opaque obj/<32-hex>.asb (single-file blob, pack block, or first segment)
   contentHash: string; // BLAKE2b-256 hex of raw local disk bytes
   plainSize: number; // byte length of local disk bytes
   lockState: LockState;
   lockScopeId?: string;
   packOffset?: number; // byte offset inside decrypted ASPK pack block
   packLength?: number; // raw payload length inside pack block
+  segments?: SyncFileSegment[]; // populated when a larger file (> 7 MiB) is split across encrypted blocks
 }
 
 export interface SyncManifest {
@@ -233,8 +240,6 @@ export interface AstralSyncSettings {
   bootLockoutUntil: number;
   promptStartupMode: boolean;
   idleLockMinutes: number;
-  backgroundAutoLockMinutes?: number;
-  lastBackgroundAt?: number;
   vaultLocked?: boolean;
   primaryProvider: "github" | "gdrive" | "none";
   secondaryProvider: "github" | "gdrive" | "none";
@@ -282,7 +287,6 @@ export const DEFAULT_GDRIVE_POLL_SECONDS = 15;
 export const DEFAULT_KEEP_LAST_COMMITS = 7;
 export const LARGE_REPLACEMENT_DROP_RATIO = 0.4; // >40% shrink or >50% lines changed
 export const MAX_SAFE_ENCRYPT_BYTES = 15 * 1024 * 1024; // 15 MiB safe mobile encryption ceiling
-export const SMALL_FILE_PACK_THRESHOLD_BYTES = 10 * 1024; // <= 10 KiB grouped into pack blocks
+export const SMALL_FILE_PACK_THRESHOLD_BYTES = 7 * 1024 * 1024; // pack all files <= 7 MiB into 7-8 MiB blocks
 export const PACK_TARGET_BYTES = 7 * 1024 * 1024; // 7 MiB target block size (6-8 MiB range)
-export const PACK_MAX_BYTES = 8 * 1024 * 1024; // 8 MiB hard cap per pack block
-export const DEFAULT_BACKGROUND_AUTO_LOCK_MINUTES = 10;
+export const PACK_MAX_BYTES = 8 * 1024 * 1024; // 8 MiB hard cap per encrypted block

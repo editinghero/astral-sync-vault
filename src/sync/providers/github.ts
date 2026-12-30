@@ -637,7 +637,9 @@ export class GitHubSyncProvider implements SyncProvider {
       });
     }
 
-    for (const [remoteObjId, bytes] of Object.entries(payload.newBlobs)) {
+    const blobEntries = Object.entries(payload.newBlobs);
+    for (let bi = 0; bi < blobEntries.length; bi++) {
+      const [remoteObjId, bytes] = blobEntries[bi];
       const blobSha = await this.createBlob(bytes);
       treeEntries.push({
         path: remoteObjId,
@@ -645,6 +647,7 @@ export class GitHubSyncProvider implements SyncProvider {
         type: "blob",
         sha: blobSha,
       });
+      payload.onUploadProgress?.(bi + 1, blobEntries.length);
     }
 
     const manifestSha = await this.createBlob(payload.manifestBytes);

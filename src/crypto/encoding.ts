@@ -18,39 +18,76 @@ export function utf8Decode(bytes: Uint8Array): string {
   return textDecoder.decode(bytes);
 }
 
+const BASE64_LOOKUP = new Uint8Array(128);
+BASE64_LOOKUP.fill(255);
+for (let i = 0; i < BASE64_CHARS.length; i++) {
+  BASE64_LOOKUP[BASE64_CHARS.charCodeAt(i)] = i;
+}
+
 export function toBase64(bytes: Uint8Array): string {
-  let out = "";
   const len = bytes.length;
+  if (len === 0) return "";
+  if (typeof btoa === "function") {
+    const CHUNK = 24576; // multiple of 3 for safe chunked encoding
+    const parts: string[] = [];
+    for (let off = 0; off < len; off += CHUNK) {
+      const end = Math.min(len, off + CHUNK);
+      const chars: string[] = new Array(end - off);
+      for (let i = off; i < end; i++) {
+        chars[i - off] = String.fromCharCode(bytes[i]);
+      }
+      parts.push(btoa(chars.join("")));
+    }
+    return parts.join("");
+  }
+  const chunks: string[] = [];
   for (let i = 0; i < len; i += 3) {
     const a = bytes[i];
     const b = i + 1 < len ? bytes[i + 1] : 0;
     const c = i + 2 < len ? bytes[i + 2] : 0;
     const triple = (a << 16) | (b << 8) | c;
-    out += BASE64_CHARS[(triple >> 18) & 63];
-    out += BASE64_CHARS[(triple >> 12) & 63];
-    out += i + 1 < len ? BASE64_CHARS[(triple >> 6) & 63] : "=";
-    out += i + 2 < len ? BASE64_CHARS[triple & 63] : "=";
+    chunks.push(
+      BASE64_CHARS[(triple >> 18) & 63] +
+        BASE64_CHARS[(triple >> 12) & 63] +
+        (i + 1 < len ? BASE64_CHARS[(triple >> 6) & 63] : "=") +
+        (i + 2 < len ? BASE64_CHARS[triple & 63] : "="),
+    );
   }
-  return out;
+  return chunks.join("");
 }
 
 export function fromBase64(input: string): Uint8Array {
-  const clean = input.replace(/\s+/g, "");
+  if (input.length === 0) return new Uint8Array(0);
+  // Strip ASCII whitespace quickly before checking padding/characters.
+  let clean = input;
+  if (/[\s]/.test(input)) {
+    clean = input.replace(/\s+/g, "");
+  }
   if (clean.length === 0) return new Uint8Array(0);
-  if (clean.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(clean)) {
+  if (clean.length % 4 !== 0) {
     throw new Error("Invalid base64 encoding");
   }
   let pad = 0;
-  if (clean.endsWith("==")) pad = 2;
-  else if (clean.endsWith("=")) pad = 1;
+  if (clean.charCodeAt(clean.length - 1) === 61) {
+    pad++;
+    if (clean.charCodeAt(clean.length - 2) === 61) pad++;
+  }
   const outLen = (clean.length / 4) * 3 - pad;
   const out = new Uint8Array(outLen);
   let oi = 0;
-  for (let i = 0; i < clean.length; i += 4) {
-    const a = BASE64_CHARS.indexOf(clean[i]);
-    const b = BASE64_CHARS.indexOf(clean[i + 1]);
-    const c = clean[i + 2] === "=" ? 0 : BASE64_CHARS.indexOf(clean[i + 2]);
-    const d = clean[i + 3] === "=" ? 0 : BASE64_CHARS.indexOf(clean[i + 3]);
+  const limit = clean.length;
+  for (let i = 0; i < limit; i += 4) {
+    const c0 = clean.charCodeAt(i);
+    const c1 = clean.charCodeAt(i + 1);
+    const c2 = clean.charCodeAt(i + 2);
+    const c3 = clean.charCodeAt(i + 3);
+    const a = c0 < 128 ? BASE64_LOOKUP[c0] : 255;
+    const b = c1 < 128 ? BASE64_LOOKUP[c1] : 255;
+    const c = c2 === 61 ? 0 : c2 < 128 ? BASE64_LOOKUP[c2] : 255;
+    const d = c3 === 61 ? 0 : c3 < 128 ? BASE64_LOOKUP[c3] : 255;
+    if ((a | b | c | d) === 255 || (i + 4 < limit && (c2 === 61 || c3 === 61))) {
+      throw new Error("Invalid base64 encoding");
+    }
     const triple = (a << 18) | (b << 12) | (c << 6) | d;
     if (oi < outLen) out[oi++] = (triple >> 16) & 0xff;
     if (oi < outLen) out[oi++] = (triple >> 8) & 0xff;

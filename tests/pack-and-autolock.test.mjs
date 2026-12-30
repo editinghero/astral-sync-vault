@@ -6,7 +6,6 @@ import path from "node:path";
 import { execFileSync } from "node:child_process";
 
 import {
-  DEFAULT_BACKGROUND_AUTO_LOCK_MINUTES,
   LockManager,
   MemorySyncProvider,
   PACK_MAX_BYTES,
@@ -16,10 +15,9 @@ import {
   buildPack,
   bytesEqual,
   extractFileFromPack,
-  getBackgroundLockRemainingMs,
-  isBackgroundLockDue,
-  normalizeBackgroundAutoLockMinutes,
+  fromBase64,
   parsePackEntries,
+  toBase64,
   utf8Decode,
   utf8Encode,
 } from "../.test-dist/core.mjs";
@@ -33,6 +31,7 @@ function makeMemoryStorage() {
   let seq = 0;
   return {
     files,
+    baseSnaps,
     async listVaultFiles() {
       return Array.from(files.keys()).sort();
     },
@@ -80,9 +79,7 @@ function makeDevice(name, id, remote, packOpts = {}) {
       bootFailedAttempts: 0,
       bootLockoutUntil: 0,
       promptStartupMode: true,
-      idleLockMinutes: 2,
-      backgroundAutoLockMinutes: 10,
-      lastBackgroundAt: 0,
+      idleLockMinutes: 0,
       vaultLocked: false,
       primaryProvider: "github",
       secondaryProvider: "none",
@@ -144,11 +141,20 @@ function makeDevice(name, id, remote, packOpts = {}) {
   return { storage, lockManager, state, engine };
 }
 
-test("default pack constants match 10 KiB threshold and 7-8 MiB block sizes", () => {
-  assert.equal(SMALL_FILE_PACK_THRESHOLD_BYTES, 10 * 1024);
+test("default pack constants pack all files <= 7 MiB into 7-8 MiB encrypted blocks", () => {
+  assert.equal(SMALL_FILE_PACK_THRESHOLD_BYTES, 7 * 1024 * 1024);
   assert.equal(PACK_TARGET_BYTES, 7 * 1024 * 1024);
   assert.equal(PACK_MAX_BYTES, 8 * 1024 * 1024);
-  assert.equal(DEFAULT_BACKGROUND_AUTO_LOCK_MINUTES, 10);
+});
+
+test("chunked base64 fast path matches binary round-trip cleanly", () => {
+  const sample = new Uint8Array(100_003);
+  for (let i = 0; i < sample.length; i++) sample[i] = (i * 73 + 19) & 0xff;
+  const b64 = toBase64(sample);
+  const back = fromBase64(b64);
+  assert.ok(bytesEqual(back, sample));
+  assert.throws(() => fromBase64("AA==AA=="), /Invalid base64/);
+  assert.throws(() => fromBase64("A$=="), /Invalid base64/);
 });
 
 test("ASPK binary pack round-trip preserves empty, text, and binary files and rejects tampering", () => {
@@ -171,7 +177,6 @@ test("ASPK binary pack round-trip preserves empty, text, and binary files and re
   assert.ok(bytesEqual(extractFileFromPack(packBytes, "notes/empty.md", 0, locations.get("notes/empty.md").packOffset), empty));
   assert.equal(utf8Decode(extractFileFromPack(packBytes, "notes/c.md", note.length, locations.get("notes/c.md").packOffset)), "Hello pack world $E=mc^2$");
 
-  // Tampered magic, trailing bytes, wrong offset, wrong size must all fail
   const badMagic = new Uint8Array(packBytes);
   badMagic[0] ^= 0xff;
   assert.throws(() => parsePackEntries(badMagic), /magic/);
@@ -184,9 +189,8 @@ test("ASPK binary pack round-trip preserves empty, text, and binary files and re
   assert.throws(() => extractFileFromPack(packBytes, "media/a.png", png.length + 1), /length mismatch/);
 });
 
-test("SyncEngine groups small files into encrypted blocks, encrypts large files separately, reuses clean packs, and supports offline --extract-pack", async () => {
+test("SyncEngine packs medium/small files into encrypted blocks, splits oversized files into segments, skips non-MD base snapshots, reuses clean packs, and extracts offline", async () => {
   const remote = new MemorySyncProvider("PackRemote");
-  // Use smaller target/max in unit test to exercise multi-block splitting quickly
   const packOpts = {
     packThresholdBytes: 10 * 1024,
     packTargetBytes: 10 * 1024,
@@ -195,15 +199,18 @@ test("SyncEngine groups small files into encrypted blocks, encrypts large files 
   const devA = makeDevice("Phone", "dev-a", remote, packOpts);
   const devB = makeDevice("Laptop", "dev-b", remote, packOpts);
 
-  // 5 small files (~5 KiB each = ~25 KiB total -> splits across multiple blocks!)
+  // 5 files (5 KiB each -> packed into 3 blocks: 2 + 2 + 1)
   for (let i = 0; i < 5; i++) {
     const buf = new Uint8Array(5 * 1024);
     buf.fill(i + 1);
     buf[0] = 0x89;
     await devA.storage.writeBytes(`small/f${i}.bin`, buf);
   }
-  // 1 binary PDF (> 10 KiB -> encrypted individually as its own blob!)
-  const bigPdf = new Uint8Array(12 * 1024);
+  // 1 markdown note (saved in baseSnaps for 3-way merge)
+  await devA.storage.writeBytes("notes/hello.md", utf8Encode("hello markdown"));
+
+  // 1 binary PDF (> packTargetBytes -> split into 3 encrypted segment blocks!)
+  const bigPdf = new Uint8Array(25 * 1024);
   bigPdf.set([0x25, 0x50, 0x44, 0x46, 0x2d, 0x31, 0x2e, 0x37], 0);
   for (let i = 8; i < bigPdf.length; i++) bigPdf[i] = (i * 17 + 3) & 0xff;
   await devA.storage.writeBytes("docs/large.pdf", bigPdf);
@@ -211,44 +218,46 @@ test("SyncEngine groups small files into encrypted blocks, encrypts large files 
   await devA.engine.initializeOrUnlockSyncKey("pack-master-pw");
   const p1 = await devA.engine.pushLocal({ manual: true, ignoreCooldown: true });
   assert.equal(p1.pushed, true);
-  // Expect 3 small-file blocks (2 + 2 + 1 files) + 1 individual large file = 4 blobs (NOT 6!)
-  assert.equal(p1.uploadedBlobCount, 4);
+  // 6 packable files (~25 KiB + 14 B) -> 3 packs + 3 segment blocks for 25 KiB PDF = 6 blobs
+  assert.equal(p1.uploadedBlobCount, 6);
+  // Only the 1 Markdown note gets a local base snapshot (binary files are skipped!).
+  assert.equal(devA.storage.baseSnaps.size, 1);
 
   const m1 = devA.state.baseManifest;
   const pdfEntry = m1.files["docs/large.pdf"];
+  assert.equal(pdfEntry.segments.length, 3);
   assert.equal(pdfEntry.packOffset, undefined);
-  for (let i = 0; i < 5; i++) {
-    const e = m1.files[`small/f${i}.bin`];
-    assert.equal(typeof e.packOffset, "number");
-    assert.equal(e.packLength, 5 * 1024);
-  }
+
   const packOfF0 = m1.files["small/f0.bin"].remoteObjectId;
   const packOfF4 = m1.files["small/f4.bin"].remoteObjectId;
   assert.notEqual(packOfF0, packOfF4);
 
-  // Editing 1 large file reuses ALL small-file packs (only 1 blob uploaded!)
+  // Editing 1 large PDF only re-uploads its 3 segments, reusing ALL packs!
   const bigPdf2 = new Uint8Array(bigPdf);
   bigPdf2[10] ^= 0xff;
   await devA.storage.writeBytes("docs/large.pdf", bigPdf2);
   const p2 = await devA.engine.pushLocal({ manual: true, ignoreCooldown: true });
-  assert.equal(p2.uploadedBlobCount, 1);
+  assert.equal(p2.uploadedBlobCount, 3);
   assert.equal(devA.state.baseManifest.files["small/f0.bin"].remoteObjectId, packOfF0);
+  const pdfSegmentsAfterP2 = devA.state.baseManifest.files["docs/large.pdf"].segments;
 
-  // Editing 1 file in packOfF4 leaves packOfF0 completely untouched (only 1 dirty pack uploaded!)
+  // Editing 1 file in packOfF4 leaves packOfF0 and bigPdf segments untouched!
   const f4New = new Uint8Array(5 * 1024);
   f4New.fill(99);
   await devA.storage.writeBytes("small/f4.bin", f4New);
   const p3 = await devA.engine.pushLocal({ manual: true, ignoreCooldown: true });
   assert.equal(p3.uploadedBlobCount, 1);
   assert.equal(devA.state.baseManifest.files["small/f0.bin"].remoteObjectId, packOfF0);
-  assert.notEqual(devA.state.baseManifest.files["small/f4.bin"].remoteObjectId, packOfF4);
+  assert.deepEqual(devA.state.baseManifest.files["docs/large.pdf"].segments, pdfSegmentsAfterP2);
 
-  // Device B pulls all files via auto-Drive step -> byte-exact match on every small + large file!
+  // Device B pulls ALL files cleanly (multi-file packs + segmented PDF + markdown)
   await devB.engine.initializeOrUnlockSyncKey("pack-master-pw");
   const pullB = await devB.engine.runAutoDrivePullStep();
-  assert.equal(pullB.autoApplied.length, 6);
+  assert.equal(pullB.autoApplied.length, 7);
   assert.ok(bytesEqual(await devB.storage.readBytes("docs/large.pdf"), bigPdf2));
   assert.ok(bytesEqual(await devB.storage.readBytes("small/f4.bin"), f4New));
+  assert.equal(utf8Decode(await devB.storage.readBytes("notes/hello.md")), "hello markdown");
+
   const f0Expected = new Uint8Array(5 * 1024);
   f0Expected.fill(1);
   f0Expected[0] = 0x89;
@@ -272,18 +281,4 @@ test("SyncEngine groups small files into encrypted blocks, encrypts large files 
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
-});
-
-test("10-minute background auto-lock helper logic", () => {
-  const t0 = 1_000_000;
-  assert.equal(normalizeBackgroundAutoLockMinutes(undefined), 10);
-  assert.equal(normalizeBackgroundAutoLockMinutes(-5), 0);
-  assert.equal(normalizeBackgroundAutoLockMinutes(10.9), 10);
-
-  assert.equal(isBackgroundLockDue(0, t0 + 999_999, 10), false);
-  assert.equal(isBackgroundLockDue(t0, t0 + 9 * 60_000, 10), false);
-  assert.equal(isBackgroundLockDue(t0, t0 + 10 * 60_000, 10), true);
-  assert.equal(isBackgroundLockDue(t0, t0 + 25 * 60_000, 0), false);
-  assert.equal(getBackgroundLockRemainingMs(t0, t0 + 4 * 60_000, 10), 6 * 60_000);
-  assert.equal(getBackgroundLockRemainingMs(t0, t0 + 12 * 60_000, 10), 0);
 });

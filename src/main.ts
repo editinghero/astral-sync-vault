@@ -9,7 +9,6 @@ import {
   type OpenViewState,
 } from "obsidian";
 import {
-  DEFAULT_BACKGROUND_AUTO_LOCK_MINUTES,
   DEFAULT_GDRIVE_POLL_SECONDS,
   DEFAULT_GITHUB_COOLDOWN_SECONDS,
   DEFAULT_KDF_MEM_LIMIT,
@@ -33,10 +32,6 @@ import {
   zeroBytes,
 } from "./crypto/envelope";
 import { createEncryptedExportArchive } from "./crypto/export-archive";
-import {
-  isBackgroundLockDue,
-  normalizeBackgroundAutoLockMinutes,
-} from "./lock/background-lock";
 import {
   detectLockStateFromBytes,
   isPathWithinScope,
@@ -136,9 +131,7 @@ function createDefaultState(deviceId: string): PersistedPluginState {
       bootFailedAttempts: 0,
       bootLockoutUntil: 0,
       promptStartupMode: true,
-      idleLockMinutes: 2,
-      backgroundAutoLockMinutes: DEFAULT_BACKGROUND_AUTO_LOCK_MINUTES,
-      lastBackgroundAt: 0,
+      idleLockMinutes: 0,
       vaultLocked: false,
       primaryProvider: "github",
       secondaryProvider: "gdrive",
@@ -200,8 +193,6 @@ export default class AstralSyncPlugin extends Plugin {
 
   private statusBarEl!: HTMLElement;
   private driveTimerId: number | null = null;
-  private idleTimerId: number | null = null;
-  private backgroundLockTimerId: number | null = null;
   private vaultLockInProgress = false;
   private lastActiveFilePath = "";
   private sessionMainPassword = ""; // memory-only, cleared on lockAll/unload/idle
@@ -303,15 +294,7 @@ export default class AstralSyncPlugin extends Plugin {
     this.registerFileMenu();
     this.addSettingTab(new AstralSyncSettingTab(this.app, this));
 
-    const recordBackgroundTimestamp = () => {
-      if (!this.isVaultLocked()) {
-        this.state.settings.lastBackgroundAt = Date.now();
-        void this.savePluginState();
-      }
-    };
     const clearOnExit = () => {
-      recordBackgroundTimestamp();
-      this.clearBackgroundAutoLockTimer();
       this.sessionMainPassword = "";
       this.lockManager.lockAll();
       this.syncEngine.clearSyncKey();
@@ -320,21 +303,6 @@ export default class AstralSyncPlugin extends Plugin {
       void this.savePluginState();
     };
     this.registerDomEvent(window, "beforeunload", clearOnExit);
-    this.registerDomEvent(window, "pagehide", recordBackgroundTimestamp);
-    this.registerDomEvent(document, "visibilitychange", () => {
-      if (document.visibilityState === "hidden") {
-        recordBackgroundTimestamp();
-        this.rescheduleBackgroundAutoLock();
-      } else {
-        this.clearBackgroundAutoLockTimer();
-        void this.checkBackgroundAutoLockOnResume();
-      }
-    });
-    this.registerDomEvent(window, "focus", () => {
-      if (document.visibilityState === "visible") {
-        void this.checkBackgroundAutoLockOnResume();
-      }
-    });
 
     // Enforce Read-only preview mode AND prompt unlock when opening locked notes!
     this.registerEvent(
@@ -404,41 +372,12 @@ export default class AstralSyncPlugin extends Plugin {
       this.app.workspace.on("editor-change", touchIfUnlocked),
     );
 
-    // Idle auto-lock check every 15s (keeps sessionMainPassword only while background
-    // auto-lock is enabled so the 10-minute background timer can still encrypt files).
-    this.idleTimerId = window.setInterval(() => {
-      void (async () => {
-        const locked = this.lockManager.checkIdleLock(
-          this.state.settings.idleLockMinutes,
-        );
-        if (locked) {
-          if (normalizeBackgroundAutoLockMinutes(this.state.settings.backgroundAutoLockMinutes) === 0) {
-            this.sessionMainPassword = "";
-          }
-          await this.markSessionLockState(false);
-          this.refreshLockedViews();
-          new Notice("AstralSync auto-locked open note/folder scopes after idle timeout.");
-        }
-      })();
-    }, 15_000);
-    this.registerInterval(this.idleTimerId);
-
+    // All locking, encryption, and decryption are strictly manual (no background auto-lock timers).
     this.app.workspace.onLayoutReady(() => {
       this.explorerMask.attach();
       if (!this.state.settings.setupCompleted) {
         this.openSetupWizard();
       } else {
-        const s = this.state.settings;
-        const mins = normalizeBackgroundAutoLockMinutes(s.backgroundAutoLockMinutes);
-        if (!s.vaultLocked && isBackgroundLockDue(s.lastBackgroundAt, Date.now(), mins)) {
-          s.vaultLocked = true;
-          s.lastBackgroundAt = 0;
-          void this.savePluginState();
-          new Notice(
-            `More than ${mins} minute(s) passed while closed. Enter your master password to continue (click Lock before closing to encrypt files on disk).`,
-            8000,
-          );
-        }
         this.launchStartupOverlay();
       }
     });
@@ -449,54 +388,6 @@ export default class AstralSyncPlugin extends Plugin {
     return Object.values(this.lockManager.getScopes()).some(
       (s) => s.scopeType === "vault" && !this.lockManager.isScopeUnlocked(s.scopeId),
     );
-  }
-
-  private clearBackgroundAutoLockTimer(): void {
-    if (this.backgroundLockTimerId !== null) {
-      window.clearTimeout(this.backgroundLockTimerId);
-      this.backgroundLockTimerId = null;
-    }
-  }
-
-  rescheduleBackgroundAutoLock(): void {
-    this.clearBackgroundAutoLockTimer();
-    const mins = normalizeBackgroundAutoLockMinutes(
-      this.state.settings.backgroundAutoLockMinutes,
-    );
-    if (mins <= 0 || this.isVaultLocked()) return;
-    if (document.visibilityState !== "hidden") return;
-    if (!this.sessionMainPassword) return;
-    this.backgroundLockTimerId = window.setTimeout(() => {
-      this.backgroundLockTimerId = null;
-      void this.checkBackgroundAutoLockOnResume();
-    }, mins * 60_000);
-  }
-
-  private async checkBackgroundAutoLockOnResume(): Promise<void> {
-    const s = this.state.settings;
-    const mins = normalizeBackgroundAutoLockMinutes(s.backgroundAutoLockMinutes);
-    if (mins <= 0 || this.isVaultLocked() || this.vaultLockInProgress) return;
-    if (!isBackgroundLockDue(s.lastBackgroundAt, Date.now(), mins)) {
-      if (document.visibilityState === "visible" && s.lastBackgroundAt) {
-        s.lastBackgroundAt = 0;
-        await this.savePluginState();
-      }
-      return;
-    }
-    if (this.sessionMainPassword) {
-      await this.lockVaultNow(this.sessionMainPassword, {
-        showProgressModal: false,
-        openMasterPageAfter: true,
-      });
-      new Notice(`Vault auto-locked and encrypted after ${mins} minute(s) in the background.`);
-      return;
-    }
-    s.vaultLocked = true;
-    s.lastBackgroundAt = 0;
-    await this.savePluginState();
-    this.refreshLockedViews();
-    this.updateStatusBar(this.syncEngine.getStatus());
-    this.openMasterPasswordPage({ showModeStep: false });
   }
 
   openMasterPasswordPage(opts?: { showModeStep?: boolean; requirePassword?: boolean }): void {
@@ -553,7 +444,6 @@ export default class AstralSyncPlugin extends Plugin {
   }
 
   override onunload(): void {
-    this.clearBackgroundAutoLockTimer();
     this.bootGate?.destroy();
     this.bootGate = null;
     this.stopAutoDriveTimer();
@@ -762,7 +652,6 @@ export default class AstralSyncPlugin extends Plugin {
         s.primaryProvider = res.provider;
         s.useSamePasswordForLocks = res.useSamePasswordForLocks;
         s.vaultLocked = false;
-        s.lastBackgroundAt = 0;
         s.github = {
           ...s.github,
           authMethod: res.github.authMethod,
@@ -782,55 +671,21 @@ export default class AstralSyncPlugin extends Plugin {
         s.encryptedBackup = res.encryptedBackup;
         this.rebuildProviders();
         this.sessionMainPassword = res.encryptedBackup ? res.mainPassword : "";
+
+        // Never auto-upload during setup! Save settings and master key verifier only;
+        // user triggers Push / Lock manually from Home whenever ready.
         if (res.encryptedBackup && res.mainPassword) {
-          onProgress(15, "Deriving master key (Argon2id)...");
+          onProgress(35, "Deriving master key (Argon2id)...");
           this.state.settings.bootGateHeader = await createBootGateHeader(
             res.mainPassword,
             s.kdf.opsLimit,
             s.kdf.memLimit,
           );
-          if (res.provider === "github") {
-            onProgress(30, "Initializing sync encryption key...");
-            await this.syncEngine.initializeOrUnlockSyncKey(res.mainPassword);
-            if (!res.remoteExists) {
-              try {
-                await this.syncEngine.pushLocal({
-                  manual: true,
-                  ignoreCooldown: true,
-                  onProgress: (pct, step) =>
-                    onProgress(35 + Math.round(pct * 0.6), step),
-                });
-              } catch (err) {
-                new Notice(
-                  `Repo connected. Tap Push when ready (${err instanceof Error ? err.message : String(err)}).`,
-                  6000,
-                );
-              }
-            } else {
-              onProgress(90, "Sync key unlocked.");
-            }
-          } else {
-            onProgress(85, "Encryption configured.");
-          }
+          onProgress(75, "Saving setup...");
         } else {
           this.state.settings.bootGateHeader = null;
           this.syncEngine.clearSyncKey();
-          if (res.provider === "github" && !res.remoteExists) {
-            onProgress(30, "Initializing repository...");
-            try {
-              await this.syncEngine.pushLocal({
-                manual: true,
-                ignoreCooldown: true,
-                onProgress: (pct, step) =>
-                  onProgress(30 + Math.round(pct * 0.65), step),
-              });
-            } catch (err) {
-              new Notice(
-                `Repo connected. Tap Push when ready (${err instanceof Error ? err.message : String(err)}).`,
-                6000,
-              );
-            }
-          }
+          onProgress(75, "Saving setup...");
         }
 
         s.setupCompleted = true;
@@ -840,10 +695,11 @@ export default class AstralSyncPlugin extends Plugin {
         await this.openDashboard();
         new Notice(
           res.provider === "github"
-            ? "Setup complete."
+            ? "Setup complete. Tap Push on Home when you want to upload."
             : res.provider === "gdrive"
               ? "Setup complete. Finish Google sign-in in Settings."
               : "Setup complete (local only).",
+          5000,
         );
       },
     }).open();
@@ -1523,7 +1379,6 @@ export default class AstralSyncPlugin extends Plugin {
   ): Promise<void> {
     if (this.vaultLockInProgress) return;
     this.vaultLockInProgress = true;
-    this.clearBackgroundAutoLockTimer();
 
     const modal = opts?.showProgressModal ? new ProgressModal(this.app, "Locking vault") : null;
     modal?.open();
@@ -1583,6 +1438,7 @@ export default class AstralSyncPlugin extends Plugin {
         const filePath = targetFiles[i];
         const pct = 18 + Math.round(((i + 1) / total) * 74);
         report(pct, `Encrypting ${i + 1}/${targetFiles.length}...`);
+        await new Promise((r) => window.setTimeout(r, 0));
 
         const abstract = this.app.vault.getAbstractFileByPath(filePath);
         if (abstract instanceof TFile && abstract.stat.size > MAX_SAFE_ENCRYPT_BYTES) {
@@ -1628,7 +1484,6 @@ export default class AstralSyncPlugin extends Plugin {
       this.lockManager.lockAll();
       this.syncEngine.clearSyncKey();
       this.state.settings.vaultLocked = true;
-      this.state.settings.lastBackgroundAt = 0;
       this.state.sessionActiveUnlocked = false;
       this.state.sessionUnlockedAt = null;
       this.detachAllLockedMarkdownViews();
@@ -1719,6 +1574,7 @@ export default class AstralSyncPlugin extends Plugin {
       const item = matching[i];
       const pct = 22 + Math.round(((i + 1) / total) * 70);
       onProgress(pct, `Decrypting ${i + 1}/${matching.length}...`);
+      await new Promise((r) => window.setTimeout(r, 0));
       try {
         const raw = await this.storage.readBytes(item.path);
         const dec = await this.lockManager.decryptFileBytesInMemory(item.path, raw);
@@ -1741,7 +1597,6 @@ export default class AstralSyncPlugin extends Plugin {
 
     this.sessionMainPassword = password;
     this.state.settings.vaultLocked = failedByScope.size > 0;
-    this.state.settings.lastBackgroundAt = 0;
     await this.markSessionLockState(false);
 
     onProgress(95, "Unlocking sync key...");

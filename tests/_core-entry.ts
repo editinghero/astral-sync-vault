@@ -4,7 +4,6 @@ export * from "../src/crypto/encoding";
 export * from "../src/crypto/envelope";
 export * from "../src/crypto/export-archive";
 export * from "../src/crypto/pack";
-export * from "../src/lock/background-lock";
 export * from "../src/lock/lock-manager";
 export * from "../src/diff/text-diff";
 export * from "../src/sync/manifest";

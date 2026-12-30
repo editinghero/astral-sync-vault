@@ -588,7 +588,9 @@ export class GoogleDriveSyncProvider implements SyncProvider {
       );
     }
 
-    for (const [remoteObjectId, bytes] of Object.entries(payload.newBlobs)) {
+    const blobEntries = Object.entries(payload.newBlobs);
+    for (let bi = 0; bi < blobEntries.length; bi++) {
+      const [remoteObjectId, bytes] = blobEntries[bi];
       const flat = this.toDriveName(remoteObjectId);
       const activeRoot = await this.ensureRootFolder();
       const existing = await this.findByName(flat, activeRoot, false);
@@ -598,6 +600,7 @@ export class GoogleDriveSyncProvider implements SyncProvider {
         "application/octet-stream",
         existing?.id,
       );
+      payload.onUploadProgress?.(bi + 1, blobEntries.length);
     }
 
     const activeRoot = await this.ensureRootFolder();

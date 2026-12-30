@@ -45,6 +45,7 @@ export interface RemoteCommitPayload {
   manifestBytes: Uint8Array;
   newBlobs: Record<string, Uint8Array>; // key = opaque remoteObjectId e.g. "obj/<hex>.asb"
   retainedObjectIds: Set<string>;
+  onUploadProgress?: (uploaded: number, total: number) => void;
 }
 
 export interface DriveChangesResult {

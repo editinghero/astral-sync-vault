@@ -5,11 +5,12 @@ import type {
   PendingSyncState,
   StartupMode,
   SyncFileEntry,
+  SyncFileSegment,
   SyncManifest,
   SyncStatus,
   SyncVaultHeader,
 } from "../types";
-import { isMarkdownPath, utf8Decode, utf8Encode } from "../crypto/encoding";
+import { concatBytes, isMarkdownPath, utf8Decode, utf8Encode } from "../crypto/encoding";
 import {
   MAX_SAFE_ENCRYPT_BYTES,
   PACK_MAX_BYTES,
@@ -282,12 +283,21 @@ export class SyncEngine {
     this.setStatus(this.getSettings().lastSyncedRevisionId ? "synced" : "local-only");
   }
 
-  async scanLocalFiles(): Promise<Record<string, LocalFileSnapshot>> {
+  private async yieldUi(): Promise<void> {
+    if (typeof window !== "undefined") {
+      await new Promise((r) => window.setTimeout(r, 0));
+    }
+  }
+
+  async scanLocalFiles(
+    onProgress?: (done: number, total: number) => void,
+  ): Promise<Record<string, LocalFileSnapshot>> {
     const all = await this.storage.listVaultFiles();
     const configDir = this.getConfigDir();
+    const paths = all.filter((logicalPath) => !shouldIgnoreVaultPath(logicalPath, configDir));
     const out: Record<string, LocalFileSnapshot> = {};
-    for (const logicalPath of all) {
-      if (shouldIgnoreVaultPath(logicalPath, configDir)) continue;
+    for (let i = 0; i < paths.length; i++) {
+      const logicalPath = paths[i];
       const bytes = await this.storage.readBytes(logicalPath);
       const hash = await blake2b256Hex(bytes);
       const det = detectLockStateFromBytes(logicalPath, bytes);
@@ -298,6 +308,10 @@ export class SyncEngine {
         lockState: det.lockState,
         ...(det.scopeId ? { lockScopeId: det.scopeId } : {}),
       };
+      if (onProgress && (i === 0 || (i + 1) % 10 === 0 || i + 1 === paths.length)) {
+        onProgress(i + 1, paths.length);
+        await this.yieldUi();
+      }
     }
     return out;
   }
@@ -383,6 +397,38 @@ export class SyncEngine {
     const provider = this.primaryProvider;
     if (!provider) throw new Error("No primary provider configured.");
 
+    // Multi-block split file (> 7 MiB sliced into <= 7 MiB encrypted segments).
+    if (entry.segments && entry.segments.length > 0) {
+      const parts: Uint8Array[] = [];
+      let totalLen = 0;
+      try {
+        for (const seg of entry.segments) {
+          const rawSegBlob = await provider.downloadBlob(seg.remoteObjectId, refSha);
+          const decSeg = await this.decryptBlobBytes(rawSegBlob);
+          try {
+            if (seg.offset < 0 || seg.length < 0 || seg.offset + seg.length > decSeg.length) {
+              throw new Error(`Invalid segment bounds for "${entry.logicalPath}"`);
+            }
+            const slice = new Uint8Array(decSeg.subarray(seg.offset, seg.offset + seg.length));
+            parts.push(slice);
+            totalLen += slice.length;
+          } finally {
+            zeroBytes(decSeg);
+          }
+        }
+        if (totalLen !== entry.plainSize) {
+          throw new Error(
+            `Segment length mismatch for "${entry.logicalPath}" (expected ${entry.plainSize}, got ${totalLen})`,
+          );
+        }
+        const combined = concatBytes(...parts);
+        await this.verifyEntryHash(combined, entry);
+        return { fileBytes: combined };
+      } finally {
+        for (const p of parts) zeroBytes(p);
+      }
+    }
+
     const isPacked = entry.packOffset !== undefined;
     if (isPacked && packCache) {
       const cached = packCache.get(entry.remoteObjectId);
@@ -441,7 +487,10 @@ export class SyncEngine {
     fileBytes: Uint8Array,
     rawRemoteBlob?: Uint8Array,
   ): Promise<void> {
-    if (entry.packOffset !== undefined || !rawRemoteBlob) {
+    // Only Markdown notes need base snapshots for 3-way text merge; skipping binary
+    // files avoids doubling local disk usage and CPU encryption time.
+    if (!isMarkdownPath(entry.logicalPath)) return;
+    if (entry.packOffset !== undefined || (entry.segments && entry.segments.length > 0) || !rawRemoteBlob) {
       const singleEnc = await this.encryptBlobBytes(fileBytes);
       await this.storage.saveEncryptedBaseSnapshot(entry.contentHash, singleEnc);
       return;
@@ -482,12 +531,13 @@ export class SyncEngine {
     for (let bi = 0; bi < batches.length; bi++) {
       const batch = batches[bi];
       opts.onPackProgress?.(bi + 1, batches.length, batch.length);
+      await this.yieldUi();
 
       const packInputs: PackInputEntry[] = [];
       const snapByPath = new Map<string, LocalFileSnapshot>();
       for (const item of batch) {
         const rawBytes = await this.storage.readBytes(item.logicalPath);
-        if (opts.saveBaseSnapshots) {
+        if (opts.saveBaseSnapshots && isMarkdownPath(item.logicalPath)) {
           const singleEnc = await this.encryptBlobBytes(rawBytes);
           await this.storage.saveEncryptedBaseSnapshot(item.snap.contentHash, singleEnc);
         }
@@ -522,6 +572,36 @@ export class SyncEngine {
         };
       }
     }
+  }
+
+  private async encryptLargeFileIntoSegments(
+    logicalPath: string,
+    snap: LocalFileSnapshot,
+    rawBytes: Uint8Array,
+    newBlobs: Record<string, Uint8Array>,
+    retainedObjectIds: Set<string>,
+  ): Promise<SyncFileEntry> {
+    const partSize = Math.max(1, this.packTargetBytes);
+    const segments: SyncFileSegment[] = [];
+    for (let off = 0; off < rawBytes.byteLength; off += partSize) {
+      const end = Math.min(rawBytes.byteLength, off + partSize);
+      const slice = rawBytes.subarray(off, end);
+      const encSeg = await this.encryptBlobBytes(slice);
+      const segId = `obj/${await randomIdHex(16)}.asb`;
+      newBlobs[segId] = encSeg;
+      retainedObjectIds.add(segId);
+      segments.push({ remoteObjectId: segId, offset: 0, length: slice.byteLength });
+      await this.yieldUi();
+    }
+    return {
+      logicalPath,
+      remoteObjectId: segments[0].remoteObjectId,
+      contentHash: snap.contentHash,
+      plainSize: snap.plainSize,
+      lockState: snap.lockState,
+      ...(snap.lockScopeId ? { lockScopeId: snap.lockScopeId } : {}),
+      segments,
+    };
   }
 
   private async decryptBlobBytes(remoteBytes: Uint8Array): Promise<Uint8Array> {
@@ -1076,9 +1156,11 @@ export class SyncEngine {
     this.setStatus("syncing", `${provider.id === "github" ? "Pushing" : "Syncing"} to ${provider.displayName}...`);
     try {
       const head = await provider.getRemoteHead();
-      onProgress?.(20, "Scanning local files...");
+      onProgress?.(12, "Scanning local files...");
       const baseManifest = this.getBaseManifest();
-      const localFiles = await this.scanLocalFiles();
+      const localFiles = await this.scanLocalFiles((done, total) => {
+        onProgress?.(12 + Math.round((done / Math.max(1, total)) * 16), `Scanning ${done}/${total}...`);
+      });
 
       const existingHeader = head.exists ? await provider.readVaultHeader() : null;
       // Never silently overwrite changes made by another device since our last sync/pull!
@@ -1166,9 +1248,13 @@ export class SyncEngine {
           baseEntry.lockState === snap.lockState &&
           baseEntry.lockScopeId === snap.lockScopeId
         ) {
-          // Reuse unchanged encrypted remote object
+          // Reuse unchanged encrypted remote object (single-file or multi-segment)
           manifestFiles[logicalPath] = baseEntry;
-          retainedObjectIds.add(baseEntry.remoteObjectId);
+          if (baseEntry.segments && baseEntry.segments.length > 0) {
+            for (const seg of baseEntry.segments) retainedObjectIds.add(seg.remoteObjectId);
+          } else {
+            retainedObjectIds.add(baseEntry.remoteObjectId);
+          }
           onProgress?.(pct, `Unchanged ${processed}/${entries.length}`);
           continue;
         }
@@ -1180,12 +1266,30 @@ export class SyncEngine {
             `"${logicalPath}" is ${mib} MiB (above the 15 MiB safe mobile encryption limit). Use unencrypted backup or move large files/databases out of this vault.`,
           );
         }
+        if (encryptedSync && rawBytes.byteLength > this.packTargetBytes) {
+          manifestFiles[logicalPath] = await this.encryptLargeFileIntoSegments(
+            logicalPath,
+            snap,
+            rawBytes,
+            newBlobs,
+            retainedObjectIds,
+          );
+          if (isMarkdownPath(logicalPath)) {
+            await this.storage.saveEncryptedBaseSnapshot(
+              snap.contentHash,
+              await this.encryptBlobBytes(rawBytes),
+            );
+          }
+          continue;
+        }
         const encBlob = await this.encryptBlobBytes(rawBytes);
         // Opaque random remote object ID (zero filename/structure leakage!)
         const remoteObjectId = `obj/${await randomIdHex(16)}.asb`;
         newBlobs[remoteObjectId] = encBlob;
         retainedObjectIds.add(remoteObjectId);
-        await this.storage.saveEncryptedBaseSnapshot(snap.contentHash, encBlob);
+        if (isMarkdownPath(logicalPath)) {
+          await this.storage.saveEncryptedBaseSnapshot(snap.contentHash, encBlob);
+        }
         manifestFiles[logicalPath] = {
           logicalPath,
           remoteObjectId,
@@ -1224,7 +1328,8 @@ export class SyncEngine {
       };
       const manifestBytes = await this.encryptManifestBytes(manifest);
 
-      onProgress?.(86, `Uploading ${Object.keys(newBlobs).length} file(s)...`);
+      const blobCount = Object.keys(newBlobs).length;
+      onProgress?.(82, `Uploading ${blobCount} encrypted block(s)...`);
       const commit = await provider.commitRevision({
         expectedHeadRefSha: head.headRefSha,
         revisionId,
@@ -1235,6 +1340,10 @@ export class SyncEngine {
         manifestBytes,
         newBlobs,
         retainedObjectIds,
+        onUploadProgress: (done, totalBlobs) => {
+          const upPct = 82 + Math.round((done / Math.max(1, totalBlobs)) * 12);
+          onProgress?.(upPct, `Uploading block ${done}/${totalBlobs}`);
+        },
       });
 
       this.setBaseManifest(manifest);
@@ -1330,6 +1439,16 @@ export class SyncEngine {
         throw new Error(
           `"${logicalPath}" is ${mib} MiB (above the 15 MiB safe mobile encryption limit).`,
         );
+      }
+      if (this.isEncryptedSync() && rawBytes.byteLength > this.packTargetBytes) {
+        backupFiles[logicalPath] = await this.encryptLargeFileIntoSegments(
+          logicalPath,
+          snap,
+          rawBytes,
+          newBlobs,
+          retainedObjectIds,
+        );
+        continue;
       }
       const encBlob = await this.encryptBlobBytes(rawBytes);
       const remoteObjectId = `obj/${await randomIdHex(16)}.asb`;
