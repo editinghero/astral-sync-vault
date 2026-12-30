@@ -1942,6 +1942,24 @@ export default class AstralSyncPlugin extends Plugin {
       return { ok: false, error: "Wrong password." };
     }
 
+    if (unlockedVaultScopeIds.size === 0) {
+      // Screen-lock-only unlock (no vault-level encrypted scope to decrypt on disk):
+      // skip scanning/reading all vault files completely so unlock is instant.
+      this.sessionMainPassword = password;
+      if (vaultScopes.length === 0) {
+        this.state.settings.vaultLocked = false;
+      }
+      await this.markSessionLockState(false);
+      onProgress(95, "Unlocking sync key...");
+      if (this.state.settings.encryptedBackup !== false) {
+        void this.syncEngine.initializeOrUnlockSyncKey(password).catch(() => undefined);
+      }
+      this.refreshLockedViews();
+      this.updateStatusBar(this.syncEngine.getStatus());
+      onProgress(100, "Unlocked");
+      return { ok: true };
+    }
+
     onProgress(18, "Scanning encrypted vault files...");
     const cfg = this.getConfigDir();
     const allFiles = (await this.storage.listVaultFiles()).filter(
