@@ -1,6 +1,6 @@
 {
   "name": "astralsync",
-  "version": "0.1.15",
+  "version": "0.1.16",
   "description": "Private encrypted journal plugin for Obsidian (desktop & mobile) with Argon2id + XChaCha20-Poly1305 and optional encrypted sync.",
   "main": "main.js",
   "license": "MIT",
