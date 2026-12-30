@@ -26,7 +26,7 @@ import {
   type SyncManifest,
   type SyncStatus,
 } from "./types";
-import { bytesEqual, isMarkdownPath, normalizeVaultPath, utf8Decode } from "./crypto/encoding";
+import { bytesEqual, isMarkdownPath, normalizeVaultPath, toExactArrayBuffer, utf8Decode } from "./crypto/encoding";
 import {
   createBootGateHeader,
   randomUuid,
@@ -59,6 +59,7 @@ import {
   PasswordPromptModal,
   PendingListModal,
   ProgressModal,
+  SaveExportModal,
   SetupWizardModal,
   SkippedFilesModal,
   WarningsModal,
@@ -1199,8 +1200,9 @@ export default class AstralSyncPlugin extends Plugin {
         await new Promise((r) => window.setTimeout(r, 0));
         try {
           const raw = await this.storage.readBytes(filePath);
+          let backupPath = "";
           try {
-            await this.storage.backupFile(filePath, "pre-unlock-remove", raw);
+            backupPath = await this.storage.backupFile(filePath, "pre-unlock-remove", raw);
           } catch {
             // Continue decrypting even if backup path hits a filesystem/name limit on mobile
           }
@@ -1210,6 +1212,14 @@ export default class AstralSyncPlugin extends Plugin {
             count++;
           } finally {
             zeroBytes(dec.plaintext);
+          }
+          // Remove the temporary pre-unlock-remove backup once plaintext is written cleanly!
+          if (backupPath) {
+            try {
+              await this.storage.deleteFile(backupPath);
+            } catch {
+              // Non-fatal: file itself is already decrypted cleanly
+            }
           }
         } catch (err) {
           failedFiles.push(`${filePath} (${err instanceof Error ? err.message : String(err)})`);
@@ -1242,7 +1252,7 @@ export default class AstralSyncPlugin extends Plugin {
       } else {
         new Notice(
           count > 0
-            ? `Removed lock from ${count} file(s). Backups saved.`
+            ? `Removed lock from ${count} file(s). Temporary backups cleaned up.`
             : "Removed stale lock entry (no encrypted files left for it).",
         );
       }
@@ -2184,6 +2194,73 @@ export default class AstralSyncPlugin extends Plugin {
     }).open();
   }
 
+  private async saveExportViaFileManager(
+    archive: Uint8Array,
+    fileName: string,
+  ): Promise<boolean> {
+    const ab = toExactArrayBuffer(archive);
+    const winWithPicker = window as unknown as {
+      showSaveFilePicker?: (opts: {
+        suggestedName: string;
+        types: Array<{ description: string; accept: Record<string, string[]> }>;
+      }) => Promise<{
+        createWritable: () => Promise<{
+          write: (data: ArrayBuffer) => Promise<void>;
+          close: () => Promise<void>;
+        }>;
+      }>;
+    };
+
+    if (typeof winWithPicker.showSaveFilePicker === "function") {
+      try {
+        const handle = await winWithPicker.showSaveFilePicker({
+          suggestedName: fileName,
+          types: [{ description: "AstralSync Encrypted Export", accept: { "application/octet-stream": [".asexport"] } }],
+        });
+        const writable = await handle.createWritable();
+        await writable.write(ab);
+        await writable.close();
+        new Notice(`Saved ${fileName}.`);
+        return true;
+      } catch (err) {
+        if (err instanceof DOMException && err.name === "AbortError") {
+          return false;
+        }
+        // Fall through to share/download fallback
+      }
+    }
+
+    const blob = new Blob([ab], { type: "application/octet-stream" });
+    if (typeof File === "function" && typeof navigator.share === "function") {
+      const file = new File([blob], fileName, { type: "application/octet-stream" });
+      if (navigator.canShare?.({ files: [file] })) {
+        try {
+          await navigator.share({ files: [file], title: fileName });
+          return true;
+        } catch (err) {
+          if (err instanceof DOMException && err.name === "AbortError") {
+            return false;
+          }
+          // Fall through to download fallback
+        }
+      }
+    }
+
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = fileName;
+    a.style.display = "none";
+    document.body.appendChild(a);
+    a.click();
+    window.setTimeout(() => {
+      a.remove();
+      URL.revokeObjectURL(url);
+    }, 1000);
+    new Notice(`Download triggered for ${fileName}.`);
+    return true;
+  }
+
   async runEncryptedExport(): Promise<void> {
     const pw = await this.askPassword({
       title: "Export encrypted backup",
@@ -2191,29 +2268,120 @@ export default class AstralSyncPlugin extends Plugin {
       confirmMode: true,
     });
     if (!pw) return;
-    const cfg = this.getConfigDir();
-    const paths = (await this.storage.listVaultFiles()).filter(
-      (p) => !shouldIgnoreVaultPath(p, cfg),
-    );
-    const files = [];
-    for (const p of paths) {
-      const data = await this.storage.readBytes(p);
-      const det = detectLockStateFromBytes(p, data);
-      files.push({
-        logicalPath: normalizeVaultPath(p),
-        lockState: det.lockState,
-        data,
-      });
+    if (Platform.isMobile) {
+      await new Promise((r) => window.setTimeout(r, 60));
     }
-    const archive = await createEncryptedExportArchive(
-      files,
-      pw,
-      this.state.settings.kdf.opsLimit,
-      this.state.settings.kdf.memLimit,
-    );
-    const stamp = new Date().toISOString().replace(/[:.]/g, "-");
-    const exportPath = `${cfg}/plugins/astralsync/exports/astralsync-${stamp}.asexport`;
-    await this.storage.writeBytes(exportPath, archive);
-    new Notice(`Backup saved to ${exportPath} (${files.length} files).`, 7000);
+
+    const modal = new ProgressModal(this.app, "Exporting encrypted backup");
+    modal.open();
+    const report = (pct: number, step: string) => {
+      modal.update(pct, step);
+      this.setProgress(true, pct, step);
+    };
+
+    const skippedLarge: SkippedLargeFile[] = [];
+    let archive: Uint8Array | null = null;
+    let tempPath = "";
+    let fileName = "";
+    let savedCount = 0;
+
+    try {
+      report(5, "Scanning vault files...");
+      const cfg = this.getConfigDir();
+      const maxEncryptBytes = this.getMaxEncryptBytes();
+      const paths = (await this.storage.listVaultFiles()).filter(
+        (p) => !shouldIgnoreVaultPath(p, cfg),
+      );
+      const files = [];
+      const total = Math.max(1, paths.length);
+      for (let i = 0; i < paths.length; i++) {
+        const p = paths[i];
+        report(
+          5 + Math.round(((i + 1) / total) * 35),
+          `Reading ${i + 1}/${paths.length}...`,
+        );
+        if (i === 0 || (i + 1) % 10 === 0) {
+          await new Promise((r) => window.setTimeout(r, 0));
+        }
+        const abstract = this.app.vault.getAbstractFileByPath(p);
+        if (abstract instanceof TFile && abstract.stat.size > maxEncryptBytes) {
+          skippedLarge.push({ path: p, sizeBytes: abstract.stat.size, operation: "encrypt" });
+          continue;
+        }
+        const data = await this.storage.readBytes(p);
+        if (data.byteLength > maxEncryptBytes) {
+          skippedLarge.push({ path: p, sizeBytes: data.byteLength, operation: "encrypt" });
+          continue;
+        }
+        const det = detectLockStateFromBytes(p, data);
+        files.push({
+          logicalPath: normalizeVaultPath(p),
+          lockState: det.lockState,
+          data,
+        });
+      }
+
+      archive = await createEncryptedExportArchive(
+        files,
+        pw,
+        this.state.settings.kdf.opsLimit,
+        this.state.settings.kdf.memLimit,
+        (pct, step) => report(40 + Math.round(pct * 0.5), step),
+      );
+
+      report(92, "Preparing file to save...");
+      const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+      fileName = `astralsync-${stamp}.asexport`;
+      tempPath = `${cfg}/plugins/astralsync/exports/.tmp-${fileName}`;
+      await this.storage.writeBytes(tempPath, archive);
+      this.state.pending.skippedLargeFiles = skippedLarge;
+      await this.savePluginState();
+      savedCount = files.length;
+      report(100, "Ready to save");
+    } catch (err) {
+      new Notice(
+        `Export failed: ${err instanceof Error ? err.message : String(err)}`,
+        8000,
+      );
+      if (tempPath) {
+        await this.storage.deleteFile(tempPath).catch(() => undefined);
+      }
+      return;
+    } finally {
+      modal.finish();
+      this.setProgress(false, 0, "");
+    }
+
+    if (!archive) return;
+    const sizeMiB = (archive.byteLength / (1024 * 1024)).toFixed(1);
+    const cfg = this.getConfigDir();
+    const finalPluginPath = `${cfg}/plugins/astralsync/exports/${fileName}`;
+
+    new SaveExportModal(this.app, {
+      fileName,
+      sizeMiB,
+      fileCount: savedCount,
+      onSaveAs: async () => {
+        const bytes = await this.storage.readBytes(tempPath);
+        const saved = await this.saveExportViaFileManager(bytes, fileName);
+        if (saved) {
+          await this.storage.deleteFile(tempPath).catch(() => undefined);
+        }
+        return saved;
+      },
+      onKeepTemp: async () => {
+        const bytes = await this.storage.readBytes(tempPath);
+        await this.storage.writeBytes(finalPluginPath, bytes);
+        await this.storage.deleteFile(tempPath).catch(() => undefined);
+        new Notice(`Saved to ${finalPluginPath}.`, 7000);
+      },
+      onDiscardTemp: async () => {
+        await this.storage.deleteFile(tempPath).catch(() => undefined);
+      },
+    }).open();
+
+    if (skippedLarge.length > 0) {
+      this.openSkippedFilesModal();
+    }
   }
 }

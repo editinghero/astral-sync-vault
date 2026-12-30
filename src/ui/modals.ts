@@ -796,6 +796,91 @@ export class SkippedFilesModal extends Modal {
   }
 }
 
+export class SaveExportModal extends Modal {
+  private readonly fileName: string;
+  private readonly sizeMiB: string;
+  private readonly fileCount: number;
+  private readonly onSaveAs: () => Promise<boolean>;
+  private readonly onKeepTemp: () => Promise<void>;
+  private readonly onDiscardTemp: () => Promise<void>;
+  private settled = false;
+
+  constructor(
+    app: App,
+    opts: {
+      fileName: string;
+      sizeMiB: string;
+      fileCount: number;
+      onSaveAs: () => Promise<boolean>;
+      onKeepTemp: () => Promise<void>;
+      onDiscardTemp: () => Promise<void>;
+    },
+  ) {
+    super(app);
+    this.fileName = opts.fileName;
+    this.sizeMiB = opts.sizeMiB;
+    this.fileCount = opts.fileCount;
+    this.onSaveAs = opts.onSaveAs;
+    this.onKeepTemp = opts.onKeepTemp;
+    this.onDiscardTemp = opts.onDiscardTemp;
+  }
+
+  override onOpen(): void {
+    makeKeyboardSafeModal(this);
+    const { contentEl } = this;
+    contentEl.empty();
+    contentEl.createEl("h2", { text: "Export ready" });
+    contentEl.createEl("p", {
+      text: `${this.fileName} (${this.fileCount} files, ${this.sizeMiB} MiB) is encrypted and held temporarily. Choose where to save it; the temporary copy is deleted after saving.`,
+    });
+
+    const row = contentEl.createDiv({ cls: "astralsync-button-row" });
+    const saveBtn = row.createEl("button", { text: "Save file", cls: "mod-cta" });
+    saveBtn.addEventListener("click", () => {
+      void (async () => {
+        saveBtn.disabled = true;
+        try {
+          const saved = await this.onSaveAs();
+          if (saved) {
+            this.settled = true;
+            this.close();
+          } else {
+            saveBtn.disabled = false;
+          }
+        } catch (err) {
+          saveBtn.disabled = false;
+          new Notice(`Save failed: ${err instanceof Error ? err.message : String(err)}`, 7000);
+        }
+      })();
+    });
+
+    const keepBtn = row.createEl("button", { text: "Keep in plugin exports" });
+    keepBtn.addEventListener("click", () => {
+      void (async () => {
+        this.settled = true;
+        await this.onKeepTemp();
+        this.close();
+      })();
+    });
+
+    const discardBtn = row.createEl("button", { text: "Discard" });
+    discardBtn.addEventListener("click", () => {
+      void (async () => {
+        this.settled = true;
+        await this.onDiscardTemp();
+        this.close();
+      })();
+    });
+  }
+
+  override onClose(): void {
+    this.contentEl.empty();
+    if (!this.settled) {
+      void this.onDiscardTemp();
+    }
+  }
+}
+
 export class ProgressModal extends Modal {
   private readonly titleText: string;
   private fillEl!: HTMLElement;
