@@ -715,4 +715,113 @@ test("multi-chunk binary attachment locking, offline-decrypt CLI, binary merge p
   assert.equal(hugeRes.skippedLargeFiles[0].path, "video/huge.mp4");
   assert.equal(hugeRes.skippedLargeFiles[0].operation, "push");
   assert.equal(pendingHuge.skippedLargeFiles.length, 1);
+
+  // Unencrypted Google Drive mode (no master password): pushes plaintext notes directly,
+  // keeps individually LOCKED notes as ASENC ciphertext, writes NO astralsync.vault.json,
+  // and pulls cleanly on a second device without needing a sync key!
+  const unencServer = makeDriveMockServer();
+  const unencGdCfg = {
+    clientId: "cid",
+    clientSecret: "",
+    accessToken: "atk",
+    refreshToken: "",
+    tokenExpiresAt: Date.now() + 3600_000,
+    rootFolderId: "",
+    startPageToken: "",
+    pollIntervalSeconds: 15,
+  };
+  const unencGd1 = new GoogleDriveSyncProvider(() => unencGdCfg, async () => undefined, unencServer.http);
+  const stU1 = makeMemoryStorage();
+  const lmU1 = new LockManager();
+  await stU1.writeBytes("notes/plain.md", utf8Encode("PLAIN_DRIVE_NOTE"));
+  const lockU = await lmU1.createLockScope({
+    scopeType: "note",
+    targetPath: "notes/secret.md",
+    password: "item-only-pw",
+    opsLimit: TEST_OPS,
+    memLimit: TEST_MEM,
+  });
+  await stU1.writeBytes(
+    "notes/secret.md",
+    await lmU1.encryptFileBytesForScope("notes/secret.md", utf8Encode("SECRET_DRIVE_LOCKED"), lockU.scopeId),
+  );
+  lmU1.lockAll();
+  let baseU1 = null;
+  const engU1 = new SyncEngine({
+    storage: stU1,
+    lockManager: lmU1,
+    getSettings: () => makeSettings("du1", "Phone", unencGdCfg, false),
+    getPending: () => makePending(),
+    getBaseManifest: () => baseU1,
+    setBaseManifest: (m) => {
+      baseU1 = m;
+    },
+    persistState: async () => undefined,
+    getConfigDir: () => ".obsidian",
+  });
+  engU1.setProviders(unencGd1, null);
+  const pushU1 = await engU1.pushLocal({ manual: true });
+  assert.equal(pushU1.pushed, true);
+  assert.equal(pushU1.uploadedBlobCount, 2);
+  const unencNames = unencServer.listNamesInFolder();
+  assert.equal(unencNames.includes("astralsync.vault.json"), false);
+  assert.ok(unencNames.includes("meta_latest.asm"));
+  // Verify locked note ciphertext on Drive never leaks plaintext!
+  for (const rec of unencServer.store.values()) {
+    const asText = Buffer.from(rec.bytes).toString("latin1");
+    assert.equal(asText.includes("SECRET_DRIVE_LOCKED"), false);
+  }
+
+  // Second device pulls unencrypted Drive vault with NO master password
+  const unencGdCfg2 = { ...unencGdCfg, rootFolderId: "", startPageToken: "" };
+  const unencGd2 = new GoogleDriveSyncProvider(() => unencGdCfg2, async () => undefined, unencServer.http);
+  const stU2 = makeMemoryStorage();
+  const lmU2 = new LockManager();
+  let baseU2 = null;
+  const engU2 = new SyncEngine({
+    storage: stU2,
+    lockManager: lmU2,
+    getSettings: () => makeSettings("du2", "PC", unencGdCfg2, false),
+    getPending: () => makePending(),
+    getBaseManifest: () => baseU2,
+    setBaseManifest: (m) => {
+      baseU2 = m;
+    },
+    persistState: async () => undefined,
+    getConfigDir: () => ".obsidian",
+  });
+  engU2.setProviders(unencGd2, null);
+  const pullU2 = await engU2.runAutoDrivePullStep();
+  assert.deepEqual(pullU2.autoApplied.sort(), ["notes/plain.md", "notes/secret.md"]);
+  assert.equal(utf8Decode(await stU2.readBytes("notes/plain.md")), "PLAIN_DRIVE_NOTE");
+  const secretRawU2 = await stU2.readBytes("notes/secret.md");
+  assert.equal(utf8Decode(secretRawU2).includes("SECRET_DRIVE_LOCKED"), false);
+  const decSecretU2 = await lmU2.unlockEnvelopeWithPassword("notes/secret.md", secretRawU2, "item-only-pw");
+  assert.equal(utf8Decode(decSecretU2.plaintext), "SECRET_DRIVE_LOCKED");
+
+  // Unencrypted secondary backup to Drive works when primary is GitHub/Memory!
+  const priMem = makeDriveMockServer();
+  const secSrv = makeDriveMockServer();
+  const priGd = new GoogleDriveSyncProvider(() => ({ ...unencGdCfg, rootFolderId: "" }), async () => undefined, priMem.http);
+  const secGd = new GoogleDriveSyncProvider(() => ({ ...unencGdCfg, rootFolderId: "" }), async () => undefined, secSrv.http);
+  const stSec = makeMemoryStorage();
+  await stSec.writeBytes("notes/mirror.md", utf8Encode("MIRROR_UNENC"));
+  let baseSec = null;
+  const engSec = new SyncEngine({
+    storage: stSec,
+    lockManager: new LockManager(),
+    getSettings: () => makeSettings("ds1", "PC", unencGdCfg, false),
+    getPending: () => makePending(),
+    getBaseManifest: () => baseSec,
+    setBaseManifest: (m) => {
+      baseSec = m;
+    },
+    persistState: async () => undefined,
+    getConfigDir: () => ".obsidian",
+  });
+  engSec.setProviders(priGd, secGd);
+  const pushSec = await engSec.pushLocal({ manual: true });
+  assert.equal(pushSec.secondaryBackedUp, true);
+  assert.equal(secSrv.listNamesInFolder().includes("meta_latest.asm"), true);
+  assert.equal(secSrv.listNamesInFolder().includes("astralsync.vault.json"), false);
 });

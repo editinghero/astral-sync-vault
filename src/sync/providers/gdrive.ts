@@ -383,7 +383,6 @@ export class GoogleDriveSyncProvider implements SyncProvider {
     const putResp = await this.request(uploadUrl, "PUT", {
       headers: {
         "Content-Type": mimeType,
-        "Content-Length": String(bytes.byteLength),
       },
       body: bytes,
     });

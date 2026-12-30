@@ -820,7 +820,8 @@ export default class AstralSyncPlugin extends Plugin {
     }
     const ms = Math.max(10, this.state.settings.gdrive.pollIntervalSeconds || 15) * 1000;
     this.driveTimerId = window.setInterval(() => {
-      if (!this.syncEngine.hasSyncKey() || this.state.settings.paused) return;
+      const needsKey = this.state.settings.encryptedBackup !== false;
+      if ((needsKey && !this.syncEngine.hasSyncKey()) || this.state.settings.paused) return;
       void this.syncEngine.runAutoDrivePullStep().catch((err) => {
         new Notice(`Drive sync error: ${err instanceof Error ? err.message : String(err)}`);
       });

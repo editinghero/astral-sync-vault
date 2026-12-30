@@ -1530,7 +1530,7 @@ export class SyncEngine {
   }
 
   /**
-   * One-way encrypted backup to the secondary provider.
+   * One-way backup to the secondary provider (encrypted or unencrypted, matching primary mode).
    * Never reads remote diffs to alter local files.
    */
   async backupToSecondary(
@@ -1538,11 +1538,15 @@ export class SyncEngine {
     localFiles: Record<string, LocalFileSnapshot>,
   ): Promise<boolean> {
     const sec = this.secondaryProvider;
-    if (!sec || !sec.isConfigured() || !this.syncVaultHeader || !this.syncDek) {
+    if (!sec || !sec.isConfigured()) {
+      return false;
+    }
+    const encryptedSync = this.isEncryptedSync();
+    if (encryptedSync && (!this.syncVaultHeader || !this.syncDek)) {
       return false;
     }
     const head = await sec.getRemoteHead();
-    const existingHeader = head.exists ? await sec.readVaultHeader() : null;
+    const existingHeader = encryptedSync && head.exists ? await sec.readVaultHeader() : null;
     const newBlobs: Record<string, Uint8Array> = {};
     const retainedObjectIds = new Set<string>();
     const backupFiles: Record<string, SyncFileEntry> = {};
@@ -1551,18 +1555,18 @@ export class SyncEngine {
     const smallFilesToPack: Array<{ logicalPath: string; snap: LocalFileSnapshot }> = [];
 
     for (const [logicalPath, snap] of Object.entries(localFiles)) {
-      if (this.isEncryptedSync() && snap.plainSize > maxEncryptBytes) {
+      if (encryptedSync && snap.plainSize > maxEncryptBytes) {
         continue;
       }
-      if (this.isEncryptedSync() && snap.plainSize <= this.packThresholdBytes) {
+      if (encryptedSync && snap.plainSize <= this.packThresholdBytes) {
         smallFilesToPack.push({ logicalPath, snap });
         continue;
       }
       const rawBytes = await this.storage.readBytes(logicalPath);
-      if (this.isEncryptedSync() && rawBytes.byteLength > maxEncryptBytes) {
+      if (encryptedSync && rawBytes.byteLength > maxEncryptBytes) {
         continue;
       }
-      if (this.isEncryptedSync() && rawBytes.byteLength > this.packTargetBytes) {
+      if (encryptedSync && rawBytes.byteLength > this.packTargetBytes) {
         backupFiles[logicalPath] = await this.encryptLargeFileIntoSegments(
           logicalPath,
           snap,
@@ -1603,7 +1607,10 @@ export class SyncEngine {
     await sec.commitRevision({
       expectedHeadRefSha: head.headRefSha,
       revisionId: manifest.revisionId,
-      vaultHeader: existingHeader ? undefined : this.syncVaultHeader,
+      vaultHeader:
+        encryptedSync && !existingHeader && this.syncVaultHeader
+          ? this.syncVaultHeader
+          : undefined,
       manifestBytes,
       newBlobs,
       retainedObjectIds,
