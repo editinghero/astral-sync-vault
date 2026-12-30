@@ -24,7 +24,7 @@ AstralSync has not had an independent security audit. Treat it as an early proto
 ## Out of Scope
 
 - **Large files and databases**: AstralSync buffers files in memory because Obsidian's adapter does not expose streaming encryption. Encryption is intended for general notes and journals (enforced 15 MiB safe limit per file), not large videos, archives, or databases.
-- **Password recovery or password rotation** in `0.1.0` (the `keySlots[]` array leaves room for rotation later).
+- **Password recovery or password rotation** in `0.1.1` (the `keySlots[]` array leaves room for rotation later).
 - **Hiding local filenames on disk**.
 - **Inline viewing of encrypted images/PDFs** inside Obsidian's native viewers (they read raw disk bytes directly).
 - **Biometric unlock on Android/iOS** (community plugins cannot exclude device PIN/pattern fallback).

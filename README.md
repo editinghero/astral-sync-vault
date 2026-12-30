@@ -4,7 +4,7 @@ A private journal plugin for Obsidian (desktop and mobile) that encrypts notes, 
 
 Sync is optional and works strictly with your own account (no AstralSync servers, telemetry, or subscriptions).
 
-> Status: early prototype (`0.1.0`). It has not had an independent security review. Test locking, syncing, and offline recovery on a throwaway vault before using it for notes you cannot afford to lose.
+> Status: early prototype (`0.1.1`). It has not had an independent security review. Test locking, syncing, and offline recovery on a throwaway vault before using it for notes you cannot afford to lose.
 
 ## Should You Enable Encryption?
 
