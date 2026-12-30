@@ -64,6 +64,9 @@ export class AstralDashboardView extends ItemView {
     const progress = this.plugin.getSyncProgress();
 
     const isVaultLocked = this.plugin.isVaultLocked();
+    const remoteBusy = this.plugin.isActionBusy("remote-sync");
+    const exportBusy = this.plugin.isActionBusy("export");
+    const lockBusy = this.plugin.isActionBusy("lock-op");
 
     // Header
     const header = container.createDiv({ cls: "astralsync-dash-header" });
@@ -74,7 +77,9 @@ export class AstralDashboardView extends ItemView {
         text: "Unlock",
         cls: "mod-cta",
       });
+      unlockVaultBtn.disabled = lockBusy;
       unlockVaultBtn.addEventListener("click", () => {
+        if (unlockVaultBtn.disabled) return;
         this.plugin.openMasterPasswordPage({ showModeStep: false });
       });
     } else {
@@ -82,8 +87,10 @@ export class AstralDashboardView extends ItemView {
         text: "Lock",
         cls: "astralsync-btn-danger-outline",
       });
-      lockVaultBtn.disabled = isReadOnly;
+      lockVaultBtn.disabled = isReadOnly || lockBusy;
       lockVaultBtn.addEventListener("click", () => {
+        if (lockVaultBtn.disabled) return;
+        lockVaultBtn.disabled = true;
         void this.plugin.lockVaultFromHome().finally(() => void this.render());
       });
     }
@@ -230,9 +237,13 @@ export class AstralDashboardView extends ItemView {
           : "Checks and syncs encrypted changes with Google Drive.",
       )
       .addButton((b) => {
-        b.setButtonText(pushLabel).setDisabled(isReadOnly || s.primaryProvider === "none");
-        if (mode === "edit" && s.primaryProvider !== "none") b.setCta();
+        b.setButtonText(remoteBusy ? `${pushLabel}...` : pushLabel).setDisabled(
+          isReadOnly || s.primaryProvider === "none" || remoteBusy,
+        );
+        if (mode === "edit" && s.primaryProvider !== "none" && !remoteBusy) b.setCta();
         b.onClick(() => {
+          if (b.buttonEl.disabled) return;
+          b.setDisabled(true);
           void this.plugin.syncNowManual().finally(() => void this.render());
         });
       });
@@ -243,8 +254,10 @@ export class AstralDashboardView extends ItemView {
       .addButton((b) =>
         b
           .setButtonText("Pull")
-          .setDisabled(isReadOnly || s.primaryProvider === "none")
+          .setDisabled(isReadOnly || s.primaryProvider === "none" || remoteBusy)
           .onClick(() => {
+            if (b.buttonEl.disabled) return;
+            b.setDisabled(true);
             void this.plugin.pullAndShowDifferences().finally(() => void this.render());
           }),
       );
@@ -256,9 +269,11 @@ export class AstralDashboardView extends ItemView {
         .addButton((b) =>
           b
             .setButtonText("History")
-            .setDisabled(isReadOnly || !s.github.token)
+            .setDisabled(isReadOnly || !s.github.token || remoteBusy)
             .onClick(() => {
-              void this.plugin.openCommitRecoveryPicker();
+              if (b.buttonEl.disabled) return;
+              b.setDisabled(true);
+              void this.plugin.openCommitRecoveryPicker().finally(() => void this.render());
             }),
         );
     }
@@ -267,9 +282,14 @@ export class AstralDashboardView extends ItemView {
       .setName("Export backup")
       .setDesc("Save one offline-decryptable .asexport archive.")
       .addButton((b) =>
-        b.setButtonText("Export").onClick(() => {
-          void this.plugin.runEncryptedExport().finally(() => void this.render());
-        }),
+        b
+          .setButtonText(exportBusy ? "Exporting..." : "Export")
+          .setDisabled(exportBusy)
+          .onClick(() => {
+            if (b.buttonEl.disabled) return;
+            b.setDisabled(true);
+            void this.plugin.runEncryptedExport().finally(() => void this.render());
+          }),
       );
 
     // Locks group
@@ -282,16 +302,22 @@ export class AstralDashboardView extends ItemView {
       .addButton((b) =>
         b
           .setButtonText("Choose")
-          .setDisabled(isReadOnly)
+          .setDisabled(isReadOnly || lockBusy)
           .onClick(async () => {
-            const files = (await this.plugin.storage.listVaultFiles()).filter(
-              (f) => !shouldIgnoreVaultPath(f, this.plugin.getConfigDir()),
-            );
-            if (files.length === 0) {
-              new Notice("No files in vault.");
-              return;
+            if (b.buttonEl.disabled) return;
+            b.setDisabled(true);
+            try {
+              const files = (await this.plugin.storage.listVaultFiles()).filter(
+                (f) => !shouldIgnoreVaultPath(f, this.plugin.getConfigDir()),
+              );
+              if (files.length === 0) {
+                new Notice("No files in vault.");
+                return;
+              }
+              this.plugin.openNotePickerForLock(files);
+            } finally {
+              b.setDisabled(isReadOnly || this.plugin.isActionBusy("lock-op"));
             }
-            this.plugin.openNotePickerForLock(files);
           }),
       );
 
@@ -313,9 +339,10 @@ export class AstralDashboardView extends ItemView {
       .addButton((b) =>
         b
           .setButtonText("Lock")
-          .setDisabled(isReadOnly || folders.length === 0)
+          .setDisabled(isReadOnly || folders.length === 0 || lockBusy)
           .onClick(() => {
-            if (!selectedFolder) return;
+            if (!selectedFolder || b.buttonEl.disabled) return;
+            b.setDisabled(true);
             void this.plugin.lockTarget("folder", selectedFolder).finally(() => void this.render());
           }),
       );
@@ -327,8 +354,10 @@ export class AstralDashboardView extends ItemView {
         b
           .setButtonText("Lock vault")
           .setDestructive()
-          .setDisabled(isReadOnly || isVaultLocked)
+          .setDisabled(isReadOnly || isVaultLocked || lockBusy)
           .onClick(() => {
+            if (b.buttonEl.disabled) return;
+            b.setDisabled(true);
             void this.plugin.lockVaultFromHome().finally(() => void this.render());
           }),
       );
@@ -369,8 +398,10 @@ export class AstralDashboardView extends ItemView {
             b
               .setButtonText("Remove")
               .setDestructive()
-              .setDisabled(isReadOnly)
+              .setDisabled(isReadOnly || lockBusy)
               .onClick(() => {
+                if (b.buttonEl.disabled) return;
+                b.setDisabled(true);
                 void this.plugin
                   .removeLockScopeWithBackup(scope.scopeId)
                   .catch((err) => {

@@ -1772,3 +1772,411 @@ export class GuideModal extends Modal {
     this.contentEl.empty();
   }
 }
+
+export interface SecondaryBackupSetupDeps {
+  http: HttpClient;
+  provider: "github" | "gdrive";
+  github: SetupWizardDeps["github"] & {
+    refreshToken?: string;
+    tokenExpiresAt?: number;
+    connectedUser?: string;
+    keepLastNCommits: number;
+  };
+  gdrive: SetupWizardDeps["gdrive"];
+  onSave: (result: {
+    provider: "github" | "gdrive";
+    github?: SecondaryBackupSetupDeps["github"];
+    gdrive?: SecondaryBackupSetupDeps["gdrive"];
+  }) => Promise<void>;
+  onCancel: () => Promise<void>;
+}
+
+/**
+ * Focused single-provider setup wizard opened immediately when a user selects
+ * a secondary backup provider in Settings. Never alters primary sync settings,
+ * encryption mode, master password, or local vault files.
+ */
+export class SecondaryBackupSetupModal extends Modal {
+  private readonly deps: SecondaryBackupSetupDeps;
+  private gh: SecondaryBackupSetupDeps["github"];
+  private repos: Array<{ name: string; owner: string; fullName: string; defaultBranch: string }> = [];
+  private newRepoName = "astralsync-backup";
+  private gd: SecondaryBackupSetupDeps["gdrive"];
+  private gdrivePkceVerifier = "";
+  private gdriveAuthCode = "";
+  private readonly gdriveRedirect = "http://127.0.0.1:53682/callback";
+  private saved = false;
+
+  constructor(app: App, deps: SecondaryBackupSetupDeps) {
+    super(app);
+    this.deps = deps;
+    this.gh = { ...deps.github, branch: deps.github.branch || "main" };
+    this.gd = { ...deps.gdrive };
+  }
+
+  override onOpen(): void {
+    makeKeyboardSafeModal(this);
+    this.render();
+  }
+
+  private makeTempGitHub(): GitHubSyncProvider {
+    return new GitHubSyncProvider(
+      () => ({
+        ...this.gh,
+        refreshToken: this.gh.refreshToken ?? "",
+        tokenExpiresAt: this.gh.tokenExpiresAt ?? 0,
+        connectedUser: this.gh.connectedUser ?? "",
+        keepLastNCommits: this.gh.keepLastNCommits,
+        cooldownSeconds: 30,
+      }),
+      this.deps.http,
+    );
+  }
+
+  private async loadGitHubRepos(): Promise<void> {
+    const info = await this.makeTempGitHub().fetchUserAndRepos();
+    this.gh.connectedUser = info.login;
+    this.gh.owner = info.login;
+    this.repos = info.repos;
+    if (!this.gh.repo && info.repos.length > 0) {
+      this.gh.owner = info.repos[0].owner;
+      this.gh.repo = info.repos[0].name;
+      this.gh.branch = info.repos[0].defaultBranch;
+    }
+  }
+
+  private render(): void {
+    const { contentEl } = this;
+    contentEl.empty();
+    const label = this.deps.provider === "github" ? "GitHub" : "Google Drive";
+    contentEl.createEl("h2", { text: `Backup setup: ${label}` });
+    contentEl.createDiv({
+      cls: "astralsync-helper-text",
+      text: "One-way backup target pushed automatically after each primary Push/Sync. Your primary provider and master password stay unchanged.",
+    });
+
+    const box = contentEl.createDiv({ cls: "astralsync-group astralsync-mt" });
+
+    if (this.deps.provider === "github") {
+      const mRow = box.createDiv({ cls: "astralsync-button-row" });
+      for (const m of [
+        { id: "pat" as const, label: "Token (PAT)" },
+        { id: "device-flow" as const, label: "GitHub App Login" },
+      ]) {
+        const mb = mRow.createEl("button", {
+          text: m.label,
+          cls: this.gh.authMethod === m.id ? "mod-cta" : "",
+        });
+        mb.addEventListener("click", () => {
+          this.gh.authMethod = m.id;
+          this.render();
+        });
+      }
+
+      if (this.gh.authMethod === "pat") {
+        const tokIn = box.createEl("input", {
+          type: "password",
+          value: this.gh.token,
+          cls: "astralsync-input-full",
+          attr: { placeholder: "Paste GitHub token" },
+        });
+        attachFocusScroll(tokIn);
+        tokIn.addEventListener("input", () => (this.gh.token = tokIn.value.trim()));
+        const connBtn = box.createEl("button", { text: "Load my repos" });
+        connBtn.addEventListener("click", () => {
+          void (async () => {
+            if (!this.gh.token) {
+              new Notice("Paste your token first.");
+              return;
+            }
+            connBtn.disabled = true;
+            try {
+              await this.loadGitHubRepos();
+              new Notice(`Connected as @${this.gh.connectedUser}.`);
+              this.render();
+            } catch (err) {
+              new Notice(`Error: ${err instanceof Error ? err.message : String(err)}`);
+            } finally {
+              connBtn.disabled = false;
+            }
+          })();
+        });
+      } else {
+        const cidIn = box.createEl("input", {
+          type: "text",
+          value: this.gh.clientId,
+          cls: "astralsync-input-full",
+          attr: { placeholder: "GitHub App Client ID" },
+        });
+        attachFocusScroll(cidIn);
+        cidIn.addEventListener("input", () => (this.gh.clientId = cidIn.value.trim()));
+        const signBtn = box.createEl("button", {
+          text: this.gh.token ? "Signed in" : "Sign in with GitHub",
+          cls: "mod-cta",
+        });
+        signBtn.addEventListener("click", () => {
+          if (!this.gh.clientId) {
+            new Notice("Enter Client ID first.");
+            return;
+          }
+          new GitHubDeviceLoginModal(this.app, {
+            http: this.deps.http,
+            clientId: this.gh.clientId,
+            onAuthorized: async (tokens) => {
+              this.gh.token = tokens.accessToken;
+              this.gh.refreshToken = tokens.refreshToken;
+              this.gh.tokenExpiresAt = tokens.expiresAt;
+              try {
+                await this.loadGitHubRepos();
+              } catch {
+                // repo selector still works
+              }
+              this.render();
+            },
+          }).open();
+        });
+      }
+
+      if (this.gh.token) {
+        if (this.repos.length > 0) {
+          box.createEl("label", {
+            text: "Select private backup repo",
+            cls: "astralsync-helper-text",
+          });
+          const sel = box.createEl("select", { cls: "astralsync-input-full" });
+          for (const r of this.repos) {
+            const opt = sel.createEl("option", { value: r.fullName, text: r.fullName });
+            if (r.owner === this.gh.owner && r.name === this.gh.repo) opt.selected = true;
+          }
+          sel.addEventListener("change", () => {
+            const picked = this.repos.find((r) => r.fullName === sel.value);
+            if (picked) {
+              this.gh.owner = picked.owner;
+              this.gh.repo = picked.name;
+              this.gh.branch = picked.defaultBranch;
+            }
+          });
+        } else if (this.gh.repo) {
+          box.createDiv({
+            cls: "astralsync-helper-text",
+            text: `Current repo: ${this.gh.owner ? `${this.gh.owner}/` : ""}${this.gh.repo}`,
+          });
+        }
+
+        const newRepoRow = box.createDiv({ cls: "astralsync-inline-controls astralsync-mt" });
+        const newRepoIn = newRepoRow.createEl("input", {
+          type: "text",
+          value: this.newRepoName,
+          cls: "astralsync-input-grow",
+          attr: { placeholder: "Or create new private backup repo" },
+        });
+        attachFocusScroll(newRepoIn);
+        newRepoIn.addEventListener("input", () => (this.newRepoName = newRepoIn.value.trim()));
+        const createBtn = newRepoRow.createEl("button", { text: "Create repo" });
+        createBtn.addEventListener("click", () => {
+          void (async () => {
+            createBtn.disabled = true;
+            try {
+              const created = await this.makeTempGitHub().createPrivateRepo(
+                this.newRepoName || "astralsync-backup",
+              );
+              this.gh.owner = created.owner;
+              this.gh.repo = created.repo;
+              this.gh.branch = created.branch;
+              this.repos = [
+                {
+                  name: created.repo,
+                  owner: created.owner,
+                  fullName: `${created.owner}/${created.repo}`,
+                  defaultBranch: created.branch,
+                },
+                ...this.repos,
+              ];
+              new Notice(`Created ${this.gh.owner}/${this.gh.repo}.`);
+              this.render();
+            } catch (err) {
+              new Notice(`Create failed: ${err instanceof Error ? err.message : String(err)}`);
+            } finally {
+              createBtn.disabled = false;
+            }
+          })();
+        });
+      }
+    } else {
+      const cidIn = box.createEl("input", {
+        type: "text",
+        value: this.gd.clientId,
+        cls: "astralsync-input-full",
+        attr: { placeholder: "Google OAuth Client ID (...apps.googleusercontent.com)" },
+      });
+      attachFocusScroll(cidIn);
+      cidIn.addEventListener("input", () => (this.gd.clientId = cidIn.value.trim()));
+
+      const secIn = box.createEl("input", {
+        type: "password",
+        value: this.gd.clientSecret,
+        cls: "astralsync-input-full",
+        attr: { placeholder: "Google OAuth Client Secret (required for Desktop clients)" },
+      });
+      attachFocusScroll(secIn);
+      secIn.addEventListener("input", () => (this.gd.clientSecret = secIn.value.trim()));
+
+      const isConnected = Boolean(this.gd.accessToken.trim() || this.gd.refreshToken.trim());
+      if (isConnected) {
+        box.createDiv({
+          cls: "astralsync-helper-text",
+          text: "Signed in to Google Drive (uses AstralSyncVault folder). Tap Save & verify to finish.",
+        });
+        const discBtn = box.createEl("button", { text: "Disconnect Google Drive" });
+        discBtn.addEventListener("click", () => {
+          this.gd.accessToken = "";
+          this.gd.refreshToken = "";
+          this.gd.tokenExpiresAt = 0;
+          this.gd.rootFolderId = "";
+          this.gd.startPageToken = "";
+          this.render();
+        });
+      } else {
+        box.createDiv({
+          cls: "astralsync-helper-text",
+          text: "Tap Get login URL, sign in, copy the full redirected URL (even if the browser says site cannot be reached), paste it below, and tap Save code.",
+        });
+        const authBtnRow = box.createDiv({ cls: "astralsync-button-row" });
+        const getUrlBtn = authBtnRow.createEl("button", { text: "Get login URL", cls: "mod-cta" });
+        getUrlBtn.addEventListener("click", () => {
+          void (async () => {
+            if (!this.gd.clientId.trim()) {
+              new Notice("Enter Google OAuth Client ID first.");
+              return;
+            }
+            getUrlBtn.disabled = true;
+            try {
+              const pkce = await generatePkcePair();
+              this.gdrivePkceVerifier = pkce.codeVerifier;
+              const url = buildGoogleOAuthUrl({
+                clientId: this.gd.clientId.trim(),
+                redirectUri: this.gdriveRedirect,
+                codeChallenge: pkce.codeChallenge,
+                state: "astralsync",
+              });
+              await navigator.clipboard?.writeText(url).catch(() => undefined);
+              window.open(url, "_blank");
+              new Notice("Login URL opened and copied.");
+            } catch (err) {
+              new Notice(`Could not start login: ${err instanceof Error ? err.message : String(err)}`);
+            } finally {
+              getUrlBtn.disabled = false;
+            }
+          })();
+        });
+
+        const codeRow = box.createDiv({ cls: "astralsync-inline-controls astralsync-mt" });
+        const codeIn = codeRow.createEl("input", {
+          type: "text",
+          value: this.gdriveAuthCode,
+          cls: "astralsync-input-grow",
+          attr: { placeholder: "Paste code or full callback URL" },
+        });
+        attachFocusScroll(codeIn);
+        codeIn.addEventListener("input", () => (this.gdriveAuthCode = codeIn.value.trim()));
+        const saveCodeBtn = codeRow.createEl("button", { text: "Save code" });
+        saveCodeBtn.addEventListener("click", () => {
+          void (async () => {
+            const code = extractGoogleAuthCode(this.gdriveAuthCode);
+            if (!code || !this.gdrivePkceVerifier) {
+              new Notice("Tap Get login URL first, then paste the redirected URL or code.");
+              return;
+            }
+            saveCodeBtn.disabled = true;
+            try {
+              const tokens = await exchangeGoogleOAuthCode(this.deps.http, {
+                clientId: this.gd.clientId.trim(),
+                clientSecret: this.gd.clientSecret.trim() || undefined,
+                code,
+                redirectUri: this.gdriveRedirect,
+                codeVerifier: this.gdrivePkceVerifier,
+              });
+              this.gd.accessToken = tokens.accessToken;
+              if (tokens.refreshToken) this.gd.refreshToken = tokens.refreshToken;
+              this.gd.tokenExpiresAt = tokens.expiresAt;
+              this.gdriveAuthCode = "";
+              new Notice("Google Drive signed in.");
+              this.render();
+            } catch (err) {
+              new Notice(`OAuth failed: ${err instanceof Error ? err.message : String(err)}`, 8000);
+            } finally {
+              saveCodeBtn.disabled = false;
+            }
+          })();
+        });
+      }
+    }
+
+    const nav = contentEl.createDiv({ cls: "astralsync-button-row" });
+    const guideBtn = nav.createEl("button", { text: "Setup guide" });
+    guideBtn.addEventListener("click", () => new GuideModal(this.app).open());
+    const cancelBtn = nav.createEl("button", { text: "Cancel" });
+    cancelBtn.addEventListener("click", () => this.close());
+    const saveBtn = nav.createEl("button", { text: "Save & verify", cls: "mod-cta" });
+    saveBtn.addEventListener("click", () => {
+      void (async () => {
+        if (saveBtn.disabled) return;
+        saveBtn.disabled = true;
+        cancelBtn.disabled = true;
+        try {
+          if (this.deps.provider === "github") {
+            if (!this.gh.token.trim()) {
+              new Notice("Paste your GitHub token or sign in first.");
+              return;
+            }
+            if (!this.gh.owner) await this.loadGitHubRepos();
+            if (!this.gh.repo) {
+              new Notice("Pick an existing private repo or tap Create repo.");
+              return;
+            }
+            const check = await this.makeTempGitHub().testConnection();
+            if (check.canPush === false) {
+              new Notice(
+                "Your GitHub token does not have write access to this repo. Grant 'Contents: Read and write'.",
+                7000,
+              );
+              return;
+            }
+            if (check.defaultBranch) this.gh.branch = check.defaultBranch;
+            await this.deps.onSave({ provider: "github", github: this.gh });
+          } else {
+            if (!this.gd.clientId.trim()) {
+              new Notice("Enter Google OAuth Client ID first.");
+              return;
+            }
+            if (!(this.gd.accessToken.trim() || this.gd.refreshToken.trim())) {
+              new Notice("Sign in with Google Drive first (Get login URL, paste URL/code, Save code).");
+              return;
+            }
+            const tempGd = new GoogleDriveSyncProvider(
+              () => this.gd,
+              async () => undefined,
+              this.deps.http,
+            );
+            await tempGd.testConnection();
+            await this.deps.onSave({ provider: "gdrive", gdrive: this.gd });
+          }
+          this.saved = true;
+          this.close();
+        } catch (err) {
+          new Notice(`Verification failed: ${err instanceof Error ? err.message : String(err)}`, 8000);
+        } finally {
+          saveBtn.disabled = false;
+          cancelBtn.disabled = false;
+        }
+      })();
+    });
+  }
+
+  override onClose(): void {
+    this.contentEl.empty();
+    if (!this.saved) {
+      void this.deps.onCancel();
+    }
+  }
+}

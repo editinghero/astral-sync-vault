@@ -15,6 +15,7 @@ import {
   SyncEngine,
   buildGoogleOAuthUrl,
   bytesEqual,
+  computeDiffRows,
   createEncryptedExportArchive,
   createObsidianHttpClient,
   detectLockStateFromBytes,
@@ -952,4 +953,168 @@ test("multi-chunk binary attachment locking, offline-decrypt CLI, binary merge p
   assert.equal(capturedReq.contentType, "application/octet-stream");
   assert.equal(capturedReq.headers.Authorization, "Bearer tok");
   assert.equal(capturedReq.headers["Content-Type"], undefined);
+});
+
+test("empty remote has zero false conflicts, local-only files never queue as conflicts, scanCache avoids redundant reads, and resetSyncBaseline clears stale state", async () => {
+  // 1. Stale baseManifest from another provider + empty remote (remoteManifest = null)
+  // must report unpushed local additions, never conflicts or remote deletions.
+  const staleBase = {
+    v: 1,
+    revisionId: "old-gh-rev",
+    parentRevisionId: null,
+    deviceId: "d1",
+    deviceName: "Phone",
+    syncedAt: "2026-12-01T00:00:00Z",
+    files: {
+      "a.md": {
+        logicalPath: "a.md",
+        remoteObjectId: "obj/old.asb",
+        contentHash: "oldhash",
+        plainSize: 5,
+        lockState: "unlocked",
+      },
+      "b.md": {
+        logicalPath: "b.md",
+        remoteObjectId: "obj/old2.asb",
+        contentHash: "samehash",
+        plainSize: 5,
+        lockState: "unlocked",
+      },
+    },
+    keyring: {},
+  };
+  const emptyRemoteRows = computeDiffRows({
+    baseManifest: staleBase,
+    localFiles: {
+      "a.md": { logicalPath: "a.md", contentHash: "newhash", plainSize: 8, lockState: "unlocked" },
+      "b.md": { logicalPath: "b.md", contentHash: "samehash", plainSize: 5, lockState: "unlocked" },
+    },
+    remoteManifest: null,
+    localDeviceId: "d1",
+    localDeviceName: "Phone",
+  });
+  assert.equal(emptyRemoteRows.some((r) => r.changeType === "conflict"), false);
+  assert.equal(emptyRemoteRows.some((r) => r.changeType === "deleted"), false);
+  assert.equal(emptyRemoteRows.every((r) => r.changeType === "added" && r.remoteStatus === "absent"), true);
+
+  // 2. Drive auto-pull with an empty manifest (0 remote files) and many local files
+  // must NOT queue local-only files into queuedConflicts.
+  const srv = makeDriveMockServer();
+  const gdCfg = {
+    clientId: "cid",
+    clientSecret: "",
+    accessToken: "atk",
+    refreshToken: "",
+    tokenExpiresAt: Date.now() + 3600_000,
+    rootFolderId: "",
+    startPageToken: "",
+    pollIntervalSeconds: 15,
+  };
+  const gd = new GoogleDriveSyncProvider(() => gdCfg, async () => undefined, srv.http);
+  const files = new Map([
+    ["n1.md", utf8Encode("one")],
+    ["n2.md", utf8Encode("two")],
+    ["n3.md", utf8Encode("three")],
+  ]);
+  const mtimes = new Map([
+    ["n1.md", 1000],
+    ["n2.md", 1000],
+    ["n3.md", 1000],
+  ]);
+  let readCount = 0;
+  const cachedStorage = {
+    async listVaultFiles() {
+      return Array.from(files.keys()).sort();
+    },
+    async exists(p) {
+      return files.has(p);
+    },
+    async getFileStat(p) {
+      const b = files.get(p);
+      return b ? { size: b.length, mtime: mtimes.get(p) ?? 0 } : null;
+    },
+    async readBytes(p) {
+      readCount++;
+      return new Uint8Array(files.get(p));
+    },
+    async writeBytes(p, data) {
+      files.set(p, new Uint8Array(data));
+      mtimes.set(p, (mtimes.get(p) ?? 0) + 1);
+    },
+    async deleteFile(p) {
+      files.delete(p);
+    },
+    async backupFile(p) {
+      return p;
+    },
+    async saveEncryptedBaseSnapshot() {},
+    async readEncryptedBaseSnapshot() {
+      return null;
+    },
+  };
+  const settings = makeSettings("d-scan", "Phone", gdCfg, false);
+  settings.lastSyncedRevisionId = "old-gh-rev";
+  settings.lastPushedRevisionId = "old-gh-rev";
+  settings.lastRemoteHeadRefSha = "old-gh-sha";
+  const pending = makePending();
+  pending.queuedConflicts = [{ id: "stale", logicalPath: "stale.md" }];
+  let baseManifest = staleBase;
+  const eng = new SyncEngine({
+    storage: cachedStorage,
+    lockManager: new LockManager(),
+    getSettings: () => settings,
+    getPending: () => pending,
+    getBaseManifest: () => baseManifest,
+    setBaseManifest: (m) => {
+      baseManifest = m;
+    },
+    persistState: async () => undefined,
+    getConfigDir: () => ".obsidian",
+  });
+  eng.setProviders(gd, null);
+
+  // Empty Drive clears stale queuedConflicts and does zero local disk reads!
+  const emptyAuto = await eng.runAutoDrivePullStep();
+  assert.deepEqual(emptyAuto.queuedConflicts, []);
+  assert.equal(pending.queuedConflicts.length, 0);
+  assert.equal(readCount, 0);
+
+  // Commit an empty remote manifest (0 files) on Drive -> still 0 conflicts for local-only files!
+  await gd.commitRevision({
+    expectedHeadRefSha: null,
+    revisionId: "empty-remote-rev",
+    manifestBytes: utf8Encode(
+      JSON.stringify({
+        v: 1,
+        revisionId: "empty-remote-rev",
+        parentRevisionId: null,
+        deviceId: "other-dev",
+        deviceName: "Other",
+        syncedAt: "2026-12-30T00:00:00Z",
+        files: {},
+        keyring: {},
+      }),
+    ),
+    newBlobs: {},
+    retainedObjectIds: new Set(),
+  });
+  eng.resetSyncBaseline();
+  assert.equal(baseManifest, null);
+  assert.equal(settings.lastRemoteHeadRefSha, null);
+  assert.equal(pending.queuedConflicts.length, 0);
+
+  const zeroRemoteAuto = await eng.runAutoDrivePullStep();
+  assert.deepEqual(zeroRemoteAuto.autoApplied, []);
+  assert.deepEqual(zeroRemoteAuto.queuedConflicts, []);
+  assert.equal(pending.queuedConflicts.length, 0);
+  assert.equal(readCount, 3); // First scan reads 3 files.
+
+  // Second scan with unchanged size+mtime reads ZERO files from disk!
+  await eng.scanLocalFiles();
+  assert.equal(readCount, 3);
+
+  // invalidateScanCache forces a re-read of just that one file.
+  eng.invalidateScanCache("n2.md");
+  await eng.scanLocalFiles();
+  assert.equal(readCount, 4);
 });

@@ -98,28 +98,43 @@ export class AstralSyncSettingTab extends PluginSettingTab {
         s.useSamePasswordForLocks = Boolean(value);
         await this.plugin.savePluginState();
         break;
-      case "primaryProvider":
-        s.primaryProvider = value as "github" | "gdrive" | "none";
+      case "primaryProvider": {
+        const nextPrimary = value as "github" | "gdrive" | "none";
+        const changed = nextPrimary !== s.primaryProvider;
+        s.primaryProvider = nextPrimary;
         if (s.secondaryProvider !== "none" && s.secondaryProvider === s.primaryProvider) {
           s.secondaryProvider = "none";
           new Notice("Backup provider matched primary provider and was set to None.");
+        }
+        if (changed) {
+          this.plugin.syncEngine.resetSyncBaseline();
         }
         await this.plugin.savePluginState();
         this.plugin.rebuildProviders();
         this.plugin.restartAutoDriveTimer();
         this.update();
         break;
+      }
       case "secondaryProvider": {
         const picked = value as "github" | "gdrive" | "none";
         if (picked !== "none" && picked === s.primaryProvider) {
           new Notice("Backup provider must be different from the primary provider.");
           s.secondaryProvider = "none";
-        } else {
-          s.secondaryProvider = picked;
+          await this.plugin.savePluginState();
+          this.plugin.rebuildProviders();
+          this.update();
+          break;
         }
+        s.secondaryProvider = picked;
         await this.plugin.savePluginState();
         this.plugin.rebuildProviders();
         this.update();
+        if (picked === "github" || picked === "gdrive") {
+          this.plugin.openSecondaryBackupSetup(picked, {
+            revertIfUnconfigured: true,
+            onDone: () => this.update(),
+          });
+        }
         break;
       }
       case "github.authMethod":
@@ -298,7 +313,7 @@ export class AstralSyncSettingTab extends PluginSettingTab {
         },
         {
           name: "Backup provider (optional, one-way)",
-          desc: "Defaults to None. Pushes a one-way copy after each primary Push/Sync (must differ from primary).",
+          desc: "Defaults to None. Picking a provider opens its setup wizard right away. Pushes a one-way copy after each primary Push/Sync (must differ from primary).",
           control: {
             type: "dropdown",
             key: "secondaryProvider",
@@ -310,6 +325,31 @@ export class AstralSyncSettingTab extends PluginSettingTab {
             defaultValue: "none",
           },
         },
+        ...(s.secondaryProvider !== "none"
+          ? [
+              {
+                name: `Configure ${s.secondaryProvider === "github" ? "GitHub" : "Google Drive"} backup`,
+                desc: this.plugin.syncEngine.getSecondaryProvider()?.isConfigured()
+                  ? "Connected and ready. Re-run setup anytime to change account or repo."
+                  : "Not connected yet. Tap Setup to finish sign-in and verify access.",
+                render: (setting) => {
+                  setting.addButton((b) =>
+                    b
+                      .setButtonText("Setup")
+                      .setCta()
+                      .onClick(() => {
+                        if (s.secondaryProvider === "github" || s.secondaryProvider === "gdrive") {
+                          this.plugin.openSecondaryBackupSetup(s.secondaryProvider, {
+                            revertIfUnconfigured: false,
+                            onDone: () => this.update(),
+                          });
+                        }
+                      }),
+                  );
+                },
+              } satisfies SettingGroupItem,
+            ]
+          : []),
       ],
     });
 
@@ -442,11 +482,15 @@ export class AstralSyncSettingTab extends PluginSettingTab {
                 )
                 .addButton((b) =>
                   b.setButtonText("Load repos").onClick(async () => {
+                    if (b.buttonEl.disabled) return;
+                    b.setDisabled(true);
                     try {
                       await this.loadGitHubRepos();
                       this.update();
                     } catch (err) {
                       new Notice(`Failed: ${err instanceof Error ? err.message : String(err)}`);
+                    } finally {
+                      b.setDisabled(false);
                     }
                   }),
                 );
@@ -468,7 +512,13 @@ export class AstralSyncSettingTab extends PluginSettingTab {
               )
               .addButton((b) =>
                 b.setButtonText("Trim now").onClick(async () => {
-                  await this.plugin.trimGitHubHistory();
+                  if (b.buttonEl.disabled) return;
+                  b.setDisabled(true);
+                  try {
+                    await this.plugin.trimGitHubHistory();
+                  } finally {
+                    b.setDisabled(false);
+                  }
                 }),
               );
           },
@@ -577,6 +627,8 @@ export class AstralSyncSettingTab extends PluginSettingTab {
                   .setButtonText("Save")
                   .setCta()
                   .onClick(async () => {
+                    if (b.buttonEl.disabled) return;
+                    b.setDisabled(true);
                     try {
                       const code = extractGoogleAuthCode(this.gdriveAuthCode);
                       if (!code || !this.pkceVerifier) {
@@ -600,6 +652,8 @@ export class AstralSyncSettingTab extends PluginSettingTab {
                       this.update();
                     } catch (err) {
                       new Notice(`OAuth failed: ${err instanceof Error ? err.message : String(err)}`);
+                    } finally {
+                      b.setDisabled(false);
                     }
                   }),
               );
@@ -614,6 +668,8 @@ export class AstralSyncSettingTab extends PluginSettingTab {
             setting
               .addButton((b) =>
                 b.setButtonText("Test").onClick(async () => {
+                  if (b.buttonEl.disabled) return;
+                  b.setDisabled(true);
                   try {
                     const gd = new GoogleDriveSyncProvider(
                       () => s.gdrive,
@@ -624,6 +680,8 @@ export class AstralSyncSettingTab extends PluginSettingTab {
                     new Notice("Google Drive connection OK.");
                   } catch (err) {
                     new Notice(`Drive test failed: ${err instanceof Error ? err.message : String(err)}`);
+                  } finally {
+                    b.setDisabled(false);
                   }
                 }),
               )
@@ -659,9 +717,18 @@ export class AstralSyncSettingTab extends PluginSettingTab {
           desc: "Save one offline-decryptable .asexport archive.",
           render: (setting) => {
             setting.addButton((b) =>
-              b.setButtonText("Export").onClick(async () => {
-                await this.plugin.runEncryptedExport();
-              }),
+              b
+                .setButtonText(this.plugin.isActionBusy("export") ? "Exporting..." : "Export")
+                .setDisabled(this.plugin.isActionBusy("export"))
+                .onClick(async () => {
+                  if (b.buttonEl.disabled) return;
+                  b.setDisabled(true);
+                  try {
+                    await this.plugin.runEncryptedExport();
+                  } finally {
+                    b.setDisabled(false);
+                  }
+                }),
             );
           },
         },

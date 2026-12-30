@@ -60,6 +60,7 @@ import {
   PendingListModal,
   ExportDoneModal,
   ProgressModal,
+  SecondaryBackupSetupModal,
   SetupWizardModal,
   SkippedFilesModal,
   WarningsModal,
@@ -201,7 +202,9 @@ export default class AstralSyncPlugin extends Plugin {
 
   private statusBarEl!: HTMLElement;
   private driveTimerId: number | null = null;
+  private drivePollInFlight = false;
   private vaultLockInProgress = false;
+  private activeActions = new Set<string>();
   private lastActiveFilePath = "";
   private sessionMainPassword = ""; // memory-only, cleared on lockAll/unload/idle
   private syncProgress: { active: boolean; percent: number; step: string } = {
@@ -704,10 +707,14 @@ export default class AstralSyncPlugin extends Plugin {
       },
       onFinish: async (res, onProgress) => {
         const s = this.state.settings;
+        const primaryChanged = s.primaryProvider !== res.provider;
         s.device.deviceName = res.deviceName;
         s.primaryProvider = res.provider;
         if (s.secondaryProvider === s.primaryProvider) {
           s.secondaryProvider = "none";
+        }
+        if (primaryChanged) {
+          this.syncEngine.resetSyncBaseline();
         }
         s.useSamePasswordForLocks = res.useSamePasswordForLocks;
         s.vaultLocked = false;
@@ -817,6 +824,88 @@ export default class AstralSyncPlugin extends Plugin {
     }).open();
   }
 
+  openSecondaryBackupSetup(
+    provider: "github" | "gdrive",
+    opts?: { revertIfUnconfigured?: boolean; onDone?: () => void },
+  ): void {
+    const s = this.state.settings;
+    new SecondaryBackupSetupModal(this.app, {
+      http: this.httpClient,
+      provider,
+      github: {
+        authMethod: s.github.authMethod,
+        clientId: s.github.clientId,
+        owner: s.github.owner,
+        repo: s.github.repo,
+        branch: s.github.branch || "main",
+        token: s.github.token,
+        refreshToken: s.github.refreshToken,
+        tokenExpiresAt: s.github.tokenExpiresAt,
+        connectedUser: s.github.connectedUser,
+        keepLastNCommits: s.github.keepLastNCommits,
+      },
+      gdrive: {
+        clientId: s.gdrive.clientId,
+        clientSecret: s.gdrive.clientSecret,
+        accessToken: s.gdrive.accessToken,
+        refreshToken: s.gdrive.refreshToken,
+        tokenExpiresAt: s.gdrive.tokenExpiresAt,
+        rootFolderId: s.gdrive.rootFolderId,
+        startPageToken: s.gdrive.startPageToken,
+        pollIntervalSeconds: s.gdrive.pollIntervalSeconds,
+      },
+      onSave: async (res) => {
+        if (res.provider === "github" && res.github) {
+          s.github = {
+            ...s.github,
+            authMethod: res.github.authMethod,
+            clientId: res.github.clientId,
+            owner: res.github.owner,
+            repo: res.github.repo,
+            branch: res.github.branch || "main",
+            token: res.github.token,
+            refreshToken: res.github.refreshToken ?? s.github.refreshToken,
+            tokenExpiresAt: res.github.tokenExpiresAt ?? s.github.tokenExpiresAt,
+            connectedUser: res.github.connectedUser ?? s.github.connectedUser,
+          };
+        } else if (res.provider === "gdrive" && res.gdrive) {
+          s.gdrive = {
+            ...s.gdrive,
+            clientId: res.gdrive.clientId,
+            clientSecret: res.gdrive.clientSecret,
+            accessToken: res.gdrive.accessToken,
+            refreshToken: res.gdrive.refreshToken,
+            tokenExpiresAt: res.gdrive.tokenExpiresAt,
+            rootFolderId: res.gdrive.rootFolderId,
+            startPageToken: res.gdrive.startPageToken,
+          };
+        }
+        s.secondaryProvider = res.provider;
+        await this.savePluginState();
+        this.rebuildProviders();
+        new Notice(
+          res.provider === "github"
+            ? `Secondary backup connected (GitHub: ${s.github.owner}/${s.github.repo}).`
+            : "Secondary backup connected (Google Drive).",
+          5000,
+        );
+        opts?.onDone?.();
+      },
+      onCancel: async () => {
+        if (opts?.revertIfUnconfigured) {
+          const check = this.makeProvider(provider);
+          if (!check || !check.isConfigured()) {
+            s.secondaryProvider = "none";
+            await this.savePluginState();
+            this.rebuildProviders();
+            new Notice("Secondary backup setup canceled; set back to None.");
+          }
+        }
+        opts?.onDone?.();
+      },
+    }).open();
+  }
+
   private async enforceReadOnlyViews(): Promise<void> {
     const isRO = this.syncEngine.getStartupMode() === "read-only";
     document.body.classList.toggle("astralsync-readonly", isRO);
@@ -868,6 +957,23 @@ export default class AstralSyncPlugin extends Plugin {
     this.explorerMask?.update();
   }
 
+  isActionBusy(key?: string): boolean {
+    if (key) return this.activeActions.has(key);
+    return this.activeActions.size > 0;
+  }
+
+  private async runExclusive(key: string, fn: () => Promise<void>): Promise<void> {
+    if (this.activeActions.has(key)) return;
+    this.activeActions.add(key);
+    this.refreshDashboards();
+    try {
+      await fn();
+    } finally {
+      this.activeActions.delete(key);
+      this.refreshDashboards();
+    }
+  }
+
   restartAutoDriveTimer(): void {
     this.stopAutoDriveTimer();
     if (
@@ -880,10 +986,23 @@ export default class AstralSyncPlugin extends Plugin {
     const ms = Math.max(10, this.state.settings.gdrive.pollIntervalSeconds || 15) * 1000;
     this.driveTimerId = window.setInterval(() => {
       const needsKey = this.state.settings.encryptedBackup !== false;
-      if ((needsKey && !this.syncEngine.hasSyncKey()) || this.state.settings.paused) return;
-      void this.syncEngine.runAutoDrivePullStep().catch((err) => {
-        new Notice(`Drive sync error: ${err instanceof Error ? err.message : String(err)}`);
-      });
+      if (
+        (needsKey && !this.syncEngine.hasSyncKey()) ||
+        this.state.settings.paused ||
+        this.drivePollInFlight ||
+        this.activeActions.has("remote-sync")
+      ) {
+        return;
+      }
+      this.drivePollInFlight = true;
+      void this.syncEngine
+        .runAutoDrivePullStep()
+        .catch((err) => {
+          new Notice(`Drive sync error: ${err instanceof Error ? err.message : String(err)}`);
+        })
+        .finally(() => {
+          this.drivePollInFlight = false;
+        });
     }, ms);
     this.registerInterval(this.driveTimerId);
   }
@@ -1161,16 +1280,17 @@ export default class AstralSyncPlugin extends Plugin {
   }
 
   async removeLockScopeWithBackup(scopeId: string): Promise<void> {
-    if (this.syncEngine.getStartupMode() === "read-only") {
-      new Notice("Read-only mode disables changes.");
-      return;
-    }
-    const scope = this.lockManager.getScope(scopeId);
-    if (!scope) {
-      new Notice("Lock entry was already removed.");
-      return;
-    }
-    const label = this.lockManager.getScopeDisplayLabel(scope);
+    await this.runExclusive("lock-op", async () => {
+      if (this.syncEngine.getStartupMode() === "read-only") {
+        new Notice("Read-only mode disables changes.");
+        return;
+      }
+      const scope = this.lockManager.getScope(scopeId);
+      if (!scope) {
+        new Notice("Lock entry was already removed.");
+        return;
+      }
+      const label = this.lockManager.getScopeDisplayLabel(scope);
     const confirmed = await new Promise<boolean>((resolve) => {
       new ConfirmDestructiveModal(this.app, {
         title: "Remove lock (decrypt to normal files)",
@@ -1269,6 +1389,7 @@ export default class AstralSyncPlugin extends Plugin {
           const dec = await this.lockManager.decryptFileBytesInMemory(filePath, raw);
           try {
             await this.storage.writeBytes(filePath, dec.plaintext);
+            this.syncEngine.invalidateScanCache(filePath);
             count++;
           } finally {
             zeroBytes(dec.plaintext);
@@ -1328,6 +1449,7 @@ export default class AstralSyncPlugin extends Plugin {
     if (skippedLarge.length > 0) {
       this.openSkippedFilesModal();
     }
+    });
   }
 
   private registerCommands(): void {
@@ -1416,21 +1538,23 @@ export default class AstralSyncPlugin extends Plugin {
   }
 
   private async pullCommitAndReview(refSha: string): Promise<void> {
-    this.setProgress(true, 10, `Loading ${refSha.slice(0, 7)}...`);
-    try {
-      const result = await this.syncEngine.checkRemoteAtRef(refSha, (pct, step) => {
-        this.setProgress(true, pct, step);
-      });
-      this.setProgress(false, 100, result.hasDifferences ? "Review commit" : "Matches local");
-      if (!result.hasDifferences || !result.remoteManifest) {
-        new Notice("This commit matches your local files.");
-        return;
+    await this.runExclusive("remote-sync", async () => {
+      this.setProgress(true, 10, `Loading ${refSha.slice(0, 7)}...`);
+      try {
+        const result = await this.syncEngine.checkRemoteAtRef(refSha, (pct, step) => {
+          this.setProgress(true, pct, step);
+        });
+        this.setProgress(false, 100, result.hasDifferences ? "Review commit" : "Matches local");
+        if (!result.hasDifferences || !result.remoteManifest) {
+          new Notice("This commit matches your local files.");
+          return;
+        }
+        this.openDiffModal(result.revisionCheck.message, result.diffRows, result.remoteManifest, refSha);
+      } catch (err) {
+        this.setProgress(false, 0, "");
+        new Notice(`Commit load failed: ${err instanceof Error ? err.message : String(err)}`);
       }
-      this.openDiffModal(result.revisionCheck.message, result.diffRows, result.remoteManifest, refSha);
-    } catch (err) {
-      this.setProgress(false, 0, "");
-      new Notice(`Commit load failed: ${err instanceof Error ? err.message : String(err)}`);
-    }
+    });
   }
 
   private registerFileMenu(): void {
@@ -1598,11 +1722,12 @@ export default class AstralSyncPlugin extends Plugin {
   }
 
   async lockVaultFromHome(): Promise<void> {
-    if (this.syncEngine.getStartupMode() === "read-only") {
-      new Notice("Read-only mode disables locking changes.");
-      return;
-    }
-    if (this.vaultLockInProgress) return;
+    await this.runExclusive("lock-op", async () => {
+      if (this.syncEngine.getStartupMode() === "read-only") {
+        new Notice("Read-only mode disables locking changes.");
+        return;
+      }
+      if (this.vaultLockInProgress) return;
 
     let pw = this.sessionMainPassword;
     if (!pw) {
@@ -1631,6 +1756,7 @@ export default class AstralSyncPlugin extends Plugin {
     }
 
     await this.lockVaultNow(pw, { showProgressModal: true, openMasterPageAfter: true });
+    });
   }
 
   async lockVaultNow(
@@ -1731,6 +1857,7 @@ export default class AstralSyncPlugin extends Plugin {
             zeroBytes(check.plaintext);
           }
           await this.storage.writeBytes(filePath, encrypted);
+          this.syncEngine.invalidateScanCache(filePath);
           encryptedCount++;
         } catch (err) {
           failedFiles.push(
@@ -1852,6 +1979,7 @@ export default class AstralSyncPlugin extends Plugin {
         const dec = await this.lockManager.decryptFileBytesInMemory(item.path, raw);
         try {
           await this.storage.writeBytes(item.path, dec.plaintext);
+          this.syncEngine.invalidateScanCache(item.path);
         } finally {
           zeroBytes(dec.plaintext);
         }
@@ -1897,11 +2025,12 @@ export default class AstralSyncPlugin extends Plugin {
       await this.lockVaultFromHome();
       return;
     }
-    if (this.syncEngine.getStartupMode() === "read-only") {
-      new Notice("Read-only mode disables locking changes.");
-      return;
-    }
-    const label =
+    await this.runExclusive("lock-op", async () => {
+      if (this.syncEngine.getStartupMode() === "read-only") {
+        new Notice("Read-only mode disables locking changes.");
+        return;
+      }
+      const label =
       scopeType === "folder"
         ? `folder "${targetPath}"`
         : `file "${targetPath}"`;
@@ -1986,6 +2115,7 @@ export default class AstralSyncPlugin extends Plugin {
             zeroBytes(check.plaintext);
           }
           await this.storage.writeBytes(filePath, encrypted);
+          this.syncEngine.invalidateScanCache(filePath);
           encryptedCount++;
         } catch (err) {
           failedFiles.push(
@@ -2015,6 +2145,7 @@ export default class AstralSyncPlugin extends Plugin {
     if (skippedLarge.length > 0) {
       this.openSkippedFilesModal();
     }
+    });
   }
 
   async promptUnlockFile(logicalPath: string): Promise<boolean> {
@@ -2044,27 +2175,29 @@ export default class AstralSyncPlugin extends Plugin {
   }
 
   async pullAndShowDifferences(): Promise<void> {
-    if (this.syncEngine.getStartupMode() === "read-only") {
-      new Notice("Read-only mode disables network calls.");
-      return;
-    }
-    if (!(await this.ensureSyncKeyUnlocked())) return;
-    this.setProgress(true, 5, "Starting pull...");
-    try {
-      const result = await this.syncEngine.checkRemote((pct, step) => {
-        this.setProgress(true, pct, step);
-      });
-      this.setProgress(false, 100, result.hasDifferences ? "Differences found" : "Up to date");
-      if (!result.hasDifferences) {
-        new Notice(result.revisionCheck.message || "Up to date.");
+    await this.runExclusive("remote-sync", async () => {
+      if (this.syncEngine.getStartupMode() === "read-only") {
+        new Notice("Read-only mode disables network calls.");
         return;
       }
-      if (!result.remoteManifest) return;
-      this.openDiffModal(result.revisionCheck.message, result.diffRows, result.remoteManifest);
-    } catch (err) {
-      this.setProgress(false, 0, "");
-      new Notice(`Pull failed: ${err instanceof Error ? err.message : String(err)}`);
-    }
+      if (!(await this.ensureSyncKeyUnlocked())) return;
+      this.setProgress(true, 5, "Starting pull...");
+      try {
+        const result = await this.syncEngine.checkRemote((pct, step) => {
+          this.setProgress(true, pct, step);
+        });
+        this.setProgress(false, 100, result.hasDifferences ? "Differences found" : "Up to date");
+        if (!result.hasDifferences) {
+          new Notice(result.revisionCheck.message || "Up to date.");
+          return;
+        }
+        if (!result.remoteManifest) return;
+        this.openDiffModal(result.revisionCheck.message, result.diffRows, result.remoteManifest);
+      } catch (err) {
+        this.setProgress(false, 0, "");
+        new Notice(`Pull failed: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    });
   }
 
   private openDiffModal(
@@ -2147,109 +2280,115 @@ export default class AstralSyncPlugin extends Plugin {
         new Notice(res.message, 6000);
       },
       onPushAfterReview: async () => {
-        this.setProgress(true, 5, "Pushing...");
-        try {
-          const res = await this.syncEngine.pushLocal({
-            manual: true,
-            afterDiffReview: true,
-            onProgress: (pct, step) => this.setProgress(true, pct, step),
-          });
-          this.setProgress(false, res.pushed ? 100 : 0, res.pushed ? "Push complete" : "");
-          const secMsg = res.secondaryError
-            ? ` Secondary backup failed: ${res.secondaryError}`
-            : res.secondaryBackedUp
-              ? " Secondary backup updated."
-              : "";
-          new Notice(
-            res.pushed
-              ? `Pushed ${res.uploadedBlobCount} block(s).${secMsg}${res.skippedLargeFiles.length > 0 ? ` Skipped ${res.skippedLargeFiles.length} oversized file(s).` : ""}`
-              : res.reason ?? "Push skipped.",
-            res.secondaryError ? 8000 : 5000,
-          );
-          if (res.skippedLargeFiles.length > 0) {
-            this.openSkippedFilesModal();
+        await this.runExclusive("remote-sync", async () => {
+          this.setProgress(true, 5, "Pushing...");
+          try {
+            const res = await this.syncEngine.pushLocal({
+              manual: true,
+              afterDiffReview: true,
+              onProgress: (pct, step) => this.setProgress(true, pct, step),
+            });
+            this.setProgress(false, res.pushed ? 100 : 0, res.pushed ? "Push complete" : "");
+            const secMsg = res.secondaryError
+              ? ` Secondary backup failed: ${res.secondaryError}`
+              : res.secondaryBackedUp
+                ? " Secondary backup updated."
+                : "";
+            new Notice(
+              res.pushed
+                ? `Pushed ${res.uploadedBlobCount} block(s).${secMsg}${res.skippedLargeFiles.length > 0 ? ` Skipped ${res.skippedLargeFiles.length} oversized file(s).` : ""}`
+                : res.reason ?? "Push skipped.",
+              res.secondaryError ? 8000 : 5000,
+            );
+            if (res.skippedLargeFiles.length > 0) {
+              this.openSkippedFilesModal();
+            }
+          } catch (err) {
+            this.setProgress(false, 0, "");
+            new Notice(`Push failed: ${err instanceof Error ? err.message : String(err)}`);
           }
-        } catch (err) {
-          this.setProgress(false, 0, "");
-          new Notice(`Push failed: ${err instanceof Error ? err.message : String(err)}`);
-        }
+        });
       },
     }).open();
   }
 
   async syncNowManual(): Promise<void> {
-    if (this.syncEngine.getStartupMode() === "read-only") {
-      new Notice("Read-only mode disables sync.");
-      return;
-    }
-    if (!(await this.ensureSyncKeyUnlocked())) return;
-    const isGitHub = this.state.settings.primaryProvider === "github";
-    const verb = isGitHub ? "Push" : "Sync";
-    this.setProgress(true, 5, `Starting ${verb.toLowerCase()}...`);
-    try {
-      const check = await this.syncEngine.checkRemote((pct, step) => {
-        this.setProgress(true, Math.round(pct * 0.4), step);
-      });
-      if (check.hasDifferences && check.remoteManifest) {
-        this.setProgress(false, 0, "");
-        this.openDiffModal(check.revisionCheck.message, check.diffRows, check.remoteManifest);
+    await this.runExclusive("remote-sync", async () => {
+      if (this.syncEngine.getStartupMode() === "read-only") {
+        new Notice("Read-only mode disables sync.");
         return;
       }
-      const res = await this.syncEngine.pushLocal({
-        manual: true,
-        onProgress: (pct, step) => this.setProgress(true, 40 + Math.round(pct * 0.6), step),
-      });
-      this.setProgress(
-        false,
-        res.pushed ? 100 : 0,
-        res.pushed ? `${verb} complete (${res.uploadedBlobCount} uploaded)` : res.reason ?? "",
-      );
-      const secMsg = res.secondaryError
-        ? ` Secondary backup failed: ${res.secondaryError}`
-        : res.secondaryBackedUp
-          ? " Secondary backup updated."
-          : "";
-      new Notice(
-        res.pushed
-          ? `${verb} complete: ${res.uploadedBlobCount} block(s) uploaded.${secMsg}${res.skippedLargeFiles.length > 0 ? ` Skipped ${res.skippedLargeFiles.length} oversized file(s).` : ""}`
-          : res.reason ?? `${verb} skipped.`,
-        res.secondaryError ? 8000 : 5000,
-      );
-      if (res.skippedLargeFiles.length > 0) {
-        this.openSkippedFilesModal();
+      if (!(await this.ensureSyncKeyUnlocked())) return;
+      const isGitHub = this.state.settings.primaryProvider === "github";
+      const verb = isGitHub ? "Push" : "Sync";
+      this.setProgress(true, 5, `Starting ${verb.toLowerCase()}...`);
+      try {
+        const check = await this.syncEngine.checkRemote((pct, step) => {
+          this.setProgress(true, Math.round(pct * 0.4), step);
+        });
+        if (check.hasDifferences && check.remoteManifest) {
+          this.setProgress(false, 0, "");
+          this.openDiffModal(check.revisionCheck.message, check.diffRows, check.remoteManifest);
+          return;
+        }
+        const res = await this.syncEngine.pushLocal({
+          manual: true,
+          onProgress: (pct, step) => this.setProgress(true, 40 + Math.round(pct * 0.6), step),
+        });
+        this.setProgress(
+          false,
+          res.pushed ? 100 : 0,
+          res.pushed ? `${verb} complete (${res.uploadedBlobCount} uploaded)` : res.reason ?? "",
+        );
+        const secMsg = res.secondaryError
+          ? ` Secondary backup failed: ${res.secondaryError}`
+          : res.secondaryBackedUp
+            ? " Secondary backup updated."
+            : "";
+        new Notice(
+          res.pushed
+            ? `${verb} complete: ${res.uploadedBlobCount} block(s) uploaded.${secMsg}${res.skippedLargeFiles.length > 0 ? ` Skipped ${res.skippedLargeFiles.length} oversized file(s).` : ""}`
+            : res.reason ?? `${verb} skipped.`,
+          res.secondaryError ? 8000 : 5000,
+        );
+        if (res.skippedLargeFiles.length > 0) {
+          this.openSkippedFilesModal();
+        }
+      } catch (err) {
+        this.setProgress(false, 0, "");
+        new Notice(`${verb} failed: ${err instanceof Error ? err.message : String(err)}`);
       }
-    } catch (err) {
-      this.setProgress(false, 0, "");
-      new Notice(`${verb} failed: ${err instanceof Error ? err.message : String(err)}`);
-    }
+    });
   }
 
   async trimGitHubHistory(): Promise<void> {
-    if (this.syncEngine.getStartupMode() === "read-only") {
-      new Notice("Read-only mode disables network calls.");
-      return;
-    }
-    const gh = this.state.settings.github;
-    if (gh.keepLastNCommits <= 0) {
-      new Notice("Commit history limit is 0 (keep all). Set a positive number to trim.");
-      return;
-    }
-    const provider = this.makeProvider("github");
-    if (!provider || !provider.trimHistory) return;
-    const confirmed = await new Promise<boolean>((resolve) => {
-      new ConfirmDestructiveModal(this.app, {
-        title: "Trim commit history",
-        message: `Keep only the latest ${gh.keepLastNCommits} commit(s) in ${gh.repo}? Older commits are dropped from the branch.`,
-        onConfirm: resolve,
-      }).open();
+    await this.runExclusive("trim", async () => {
+      if (this.syncEngine.getStartupMode() === "read-only") {
+        new Notice("Read-only mode disables network calls.");
+        return;
+      }
+      const gh = this.state.settings.github;
+      if (gh.keepLastNCommits <= 0) {
+        new Notice("Commit history limit is 0 (keep all). Set a positive number to trim.");
+        return;
+      }
+      const provider = this.makeProvider("github");
+      if (!provider || !provider.trimHistory) return;
+      const confirmed = await new Promise<boolean>((resolve) => {
+        new ConfirmDestructiveModal(this.app, {
+          title: "Trim commit history",
+          message: `Keep only the latest ${gh.keepLastNCommits} commit(s) in ${gh.repo}? Older commits are dropped from the branch.`,
+          onConfirm: resolve,
+        }).open();
+      });
+      if (!confirmed) return;
+      try {
+        const res = await provider.trimHistory(gh.keepLastNCommits);
+        new Notice(res.reason ?? `Kept ${res.keptCommits} commit(s).`);
+      } catch (err) {
+        new Notice(`Trim failed: ${err instanceof Error ? err.message : String(err)}`);
+      }
     });
-    if (!confirmed) return;
-    try {
-      const res = await provider.trimHistory(gh.keepLastNCommits);
-      new Notice(res.reason ?? `Kept ${res.keptCommits} commit(s).`);
-    } catch (err) {
-      new Notice(`Trim failed: ${err instanceof Error ? err.message : String(err)}`);
-    }
   }
 
   openPendingModal(): void {
@@ -2267,12 +2406,13 @@ export default class AstralSyncPlugin extends Plugin {
   }
 
   async runEncryptedExport(): Promise<void> {
-    const pw = await this.askPassword({
-      title: "Export encrypted backup",
-      subtitle: "Saves one offline-decryptable .asexport file including settings, themes, snippets, and other plugins.",
-      confirmMode: true,
-    });
-    if (!pw) return;
+    await this.runExclusive("export", async () => {
+      const pw = await this.askPassword({
+        title: "Export encrypted backup",
+        subtitle: "Saves one offline-decryptable .asexport file including settings, themes, snippets, and other plugins.",
+        confirmMode: true,
+      });
+      if (!pw) return;
     if (Platform.isMobile) {
       await new Promise((r) => window.setTimeout(r, 60));
     }
@@ -2364,5 +2504,6 @@ export default class AstralSyncPlugin extends Plugin {
     if (skippedLarge.length > 0) {
       this.openSkippedFilesModal();
     }
+    });
   }
 }

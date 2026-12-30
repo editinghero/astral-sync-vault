@@ -1,4 +1,4 @@
-import type { App } from "obsidian";
+import { TFile, type App } from "obsidian";
 import { getParentFolder, normalizeVaultPath, toExactArrayBuffer } from "../crypto/encoding";
 import type { VaultStorage } from "../sync/engine";
 
@@ -68,9 +68,23 @@ export class ObsidianVaultStorage implements VaultStorage {
   }
 
   async getFileSize(logicalPath: string): Promise<number> {
-    const norm = normalizeVaultPath(logicalPath);
-    const stat = await this.app.vault.adapter.stat(norm);
+    const stat = await this.getFileStat(logicalPath);
     return stat?.size ?? -1;
+  }
+
+  async getFileStat(logicalPath: string): Promise<{ size: number; mtime: number } | null> {
+    const norm = normalizeVaultPath(logicalPath);
+    const af = this.app.vault.getAbstractFileByPath(norm);
+    if (af instanceof TFile) {
+      return { size: af.stat.size, mtime: af.stat.mtime };
+    }
+    try {
+      const stat = await this.app.vault.adapter.stat(norm);
+      if (!stat) return null;
+      return { size: stat.size, mtime: stat.mtime };
+    } catch {
+      return null;
+    }
   }
 
   async readBytes(logicalPath: string): Promise<Uint8Array> {

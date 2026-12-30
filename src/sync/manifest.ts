@@ -94,7 +94,9 @@ export interface ComputeDiffOptions {
 }
 
 export function computeDiffRows(opts: ComputeDiffOptions): DiffRow[] {
-  const baseFiles = opts.baseManifest?.files ?? {};
+  // When remoteManifest is null (empty/uninitialized provider), ignore any stale
+  // baseManifest so local files appear as unpushed additions, never deletions/conflicts.
+  const baseFiles = opts.remoteManifest ? (opts.baseManifest?.files ?? {}) : {};
   const remoteFiles = opts.remoteManifest?.files ?? {};
   const localFiles = opts.localFiles;
 
@@ -131,12 +133,16 @@ export function computeDiffRows(opts: ComputeDiffOptions): DiffRow[] {
         local.lockScopeId !== base.lockScopeId
       : Boolean(local);
 
-    const remoteChanged = base
-      ? !remote ||
-        remote.contentHash !== base.contentHash ||
-        remote.lockState !== base.lockState ||
-        remote.lockScopeId !== base.lockScopeId
-      : Boolean(remote);
+    // When the remote has no manifest yet (empty/uninitialized provider), nothing on
+    // the remote has been deleted or conflicted — local files are simply unpushed.
+    const remoteChanged = !opts.remoteManifest
+      ? false
+      : base
+        ? !remote ||
+          remote.contentHash !== base.contentHash ||
+          remote.lockState !== base.lockState ||
+          remote.lockScopeId !== base.lockScopeId
+        : Boolean(remote);
 
     // Identical on both local and remote right now -> no difference!
     if (

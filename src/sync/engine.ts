@@ -55,6 +55,7 @@ export interface VaultStorage {
   deleteFile(logicalPath: string): Promise<void>;
   exists(logicalPath: string): Promise<boolean>;
   getFileSize?(logicalPath: string): Promise<number>;
+  getFileStat?(logicalPath: string): Promise<{ size: number; mtime: number } | null>;
   backupFile(
     logicalPath: string,
     tag: string,
@@ -178,6 +179,7 @@ export class SyncEngine {
 
   private primaryProvider: SyncProvider | null = null;
   private secondaryProvider: SyncProvider | null = null;
+  private scanCache = new Map<string, { size: number; mtime: number; snapshot: LocalFileSnapshot }>();
   private syncDek: Uint8Array | null = null;
   private syncVaultHeader: SyncVaultHeader | null = null;
   private startupMode: StartupMode = "edit";
@@ -347,6 +349,35 @@ export class SyncEngine {
     return this.getSettings().syncVaultConfig !== false;
   }
 
+  invalidateScanCache(logicalPath?: string): void {
+    if (logicalPath) {
+      this.scanCache.delete(logicalPath);
+    } else {
+      this.scanCache.clear();
+    }
+  }
+
+  /**
+   * Clears sync revision/base state when switching the primary provider so a stale
+   * manifest from the old remote cannot trigger phantom deletions or conflicts.
+   */
+  resetSyncBaseline(): void {
+    const settings = this.getSettings();
+    const pending = this.getPending();
+    this.setBaseManifest(null);
+    this.scanCache.clear();
+    settings.lastSyncedRevisionId = null;
+    settings.lastPushedRevisionId = null;
+    settings.lastSyncedAt = null;
+    settings.lastSyncedByDevice = null;
+    settings.lastSyncedByDeviceId = null;
+    settings.lastRemoteHeadRefSha = null;
+    pending.queuedConflicts = [];
+    pending.pendingLocalChanges = [];
+    pending.lastError = null;
+    this.refreshIdleStatus();
+  }
+
   async scanLocalFiles(
     onProgress?: (done: number, total: number) => void,
     opts?: { skipOversizedBytes?: number; outSkipped?: SkippedLargeFile[] },
@@ -355,10 +386,38 @@ export class SyncEngine {
     const all = await this.storage.listVaultFiles({ includeConfigDir: includeConfig });
     const configDir = this.getConfigDir();
     const paths = all.filter((logicalPath) => !shouldIgnoreVaultPath(logicalPath, configDir, includeConfig));
+    const activeSet = new Set(paths);
+    for (const cachedPath of this.scanCache.keys()) {
+      if (!activeSet.has(cachedPath)) this.scanCache.delete(cachedPath);
+    }
+
     const out: Record<string, LocalFileSnapshot> = {};
+    let diskReads = 0;
     for (let i = 0; i < paths.length; i++) {
       const logicalPath = paths[i];
-      if (opts?.skipOversizedBytes && this.storage.getFileSize) {
+      let stat: { size: number; mtime: number } | null = null;
+      if (this.storage.getFileStat) {
+        stat = await this.storage.getFileStat(logicalPath);
+        if (stat && opts?.skipOversizedBytes && stat.size > opts.skipOversizedBytes) {
+          opts.outSkipped?.push({ path: logicalPath, sizeBytes: stat.size, operation: "push" });
+          if (onProgress && (i === 0 || (i + 1) % 25 === 0 || i + 1 === paths.length)) {
+            onProgress(i + 1, paths.length);
+            await this.yieldUi();
+          }
+          continue;
+        }
+        if (stat && stat.mtime > 0) {
+          const cached = this.scanCache.get(logicalPath);
+          if (cached && cached.size === stat.size && cached.mtime === stat.mtime) {
+            out[logicalPath] = cached.snapshot;
+            if (onProgress && (i === 0 || (i + 1) % 50 === 0 || i + 1 === paths.length)) {
+              onProgress(i + 1, paths.length);
+              await this.yieldUi();
+            }
+            continue;
+          }
+        }
+      } else if (opts?.skipOversizedBytes && this.storage.getFileSize) {
         const sz = await this.storage.getFileSize(logicalPath);
         if (sz > opts.skipOversizedBytes) {
           opts.outSkipped?.push({ path: logicalPath, sizeBytes: sz, operation: "push" });
@@ -369,17 +428,23 @@ export class SyncEngine {
           continue;
         }
       }
+
       const bytes = await this.storage.readBytes(logicalPath);
+      diskReads++;
       const hash = await blake2b256Hex(bytes);
       const det = detectLockStateFromBytes(logicalPath, bytes);
-      out[logicalPath] = {
+      const snapshot: LocalFileSnapshot = {
         logicalPath,
         contentHash: hash,
         plainSize: bytes.length,
         lockState: det.lockState,
         ...(det.scopeId ? { lockScopeId: det.scopeId } : {}),
       };
-      if (onProgress && (i === 0 || (i + 1) % 10 === 0 || i + 1 === paths.length)) {
+      out[logicalPath] = snapshot;
+      if (stat && stat.mtime > 0) {
+        this.scanCache.set(logicalPath, { size: stat.size, mtime: stat.mtime, snapshot });
+      }
+      if (onProgress && (i === 0 || diskReads % 10 === 0 || i + 1 === paths.length)) {
         onProgress(i + 1, paths.length);
         await this.yieldUi();
       }
@@ -790,17 +855,31 @@ export class SyncEngine {
       const { headRefSha, manifest: remoteManifest } = await this.readRemoteManifest(provider);
       onProgress?.(65, "Scanning local files...");
       const localFiles = await this.scanLocalFiles(
-        undefined,
+        (done, total) => {
+          onProgress?.(65 + Math.round((done / Math.max(1, total)) * 20), `Scanning ${done}/${total}...`);
+        },
         this.isEncryptedSync() ? { skipOversizedBytes: this.getMaxEncryptBytes() } : undefined,
       );
       onProgress?.(85, "Comparing changes...");
       const revisionCheck = evaluateRemoteRevision(remoteManifest, settings);
+      const effectiveBase = remoteManifest ? this.getBaseManifest() : null;
 
       let diffRows: DiffRow[];
-      if (revisionCheck.kind === "same-device-match") {
+      if (!remoteManifest) {
+        // Empty remote: local files are unpushed additions, never conflicts or remote deletions.
+        diffRows = computeDiffRows({
+          baseManifest: null,
+          localFiles,
+          remoteManifest: null,
+          localDeviceId: settings.device.deviceId,
+          localDeviceName: settings.device.deviceName,
+        });
+        pending.pendingLocalChanges = diffRows;
+        pending.queuedConflicts = [];
+      } else if (revisionCheck.kind === "same-device-match") {
         // Show NO remote difference; unsynced local edits still show as pending!
         const localOnlyRows = computeDiffRows({
-          baseManifest: this.getBaseManifest(),
+          baseManifest: effectiveBase,
           localFiles,
           remoteManifest,
           localDeviceId: settings.device.deviceId,
@@ -810,7 +889,7 @@ export class SyncEngine {
         diffRows = [];
       } else {
         diffRows = computeDiffRows({
-          baseManifest: this.getBaseManifest(),
+          baseManifest: effectiveBase,
           localFiles,
           remoteManifest,
           localDeviceId: settings.device.deviceId,
@@ -874,11 +953,30 @@ export class SyncEngine {
       return { autoApplied: [], queuedConflicts: pending.queuedConflicts };
     }
 
+    const head = await provider.getRemoteHead();
+    if (!head.exists) {
+      if (pending.queuedConflicts.length > 0) {
+        pending.queuedConflicts = [];
+        await this.persistState();
+      }
+      return { autoApplied: [], queuedConflicts: [] };
+    }
+    const existingBase = this.getBaseManifest();
+    if (
+      existingBase &&
+      settings.lastRemoteHeadRefSha &&
+      head.headRefSha === settings.lastRemoteHeadRefSha
+    ) {
+      return { autoApplied: [], queuedConflicts: pending.queuedConflicts };
+    }
+
     const check = await this.checkRemote();
     const autoApplied: string[] = [];
     const queued: DiffRow[] = [];
 
     if (!check.remoteManifest) {
+      pending.queuedConflicts = [];
+      await this.persistState();
       return { autoApplied, queuedConflicts: queued };
     }
 
@@ -890,13 +988,16 @@ export class SyncEngine {
 
     try {
       for (const row of check.diffRows) {
+        // Local-only files (not present on remote yet) are unpushed additions, NEVER conflicts!
+        if (!row.remoteEntry || row.remoteStatus === "absent") {
+          continue;
+        }
         const isSafeRemoteChange =
           (row.changeType === "added" || row.changeType === "edited") &&
           (row.localStatus === "absent" || row.localStatus === "unchanged") &&
-          row.remoteEntry &&
           !row.requiresConfirmation;
 
-        if (!isSafeRemoteChange || !row.remoteEntry) {
+        if (!isSafeRemoteChange) {
           queued.push(row);
           continue;
         }
@@ -911,6 +1012,7 @@ export class SyncEngine {
           backupPath = await this.storage.backupFile(row.logicalPath, "auto-drive");
         }
         await this.storage.writeBytes(row.logicalPath, localBytes);
+        this.invalidateScanCache(row.logicalPath);
         // Save individual encrypted base snapshot for future 3-way merges
         await this.saveEntryBaseSnapshot(row.remoteEntry, localBytes, rawRemoteBlob);
         nextBaseFiles[row.logicalPath] = row.remoteEntry;
@@ -1136,6 +1238,7 @@ export class SyncEngine {
               )
             : mergedPlainBytes;
         await this.storage.writeBytes(row.logicalPath, outBytes);
+        this.invalidateScanCache(row.logicalPath);
       } finally {
         zeroBytes(mergedPlainBytes);
       }
@@ -1499,6 +1602,7 @@ export class SyncEngine {
       settings.lastSyncedByDeviceId = settings.device.deviceId;
       settings.lastRemoteHeadRefSha = commit.newHeadRefSha;
       pending.pendingLocalChanges = [];
+      pending.queuedConflicts = [];
       pending.skippedLargeFiles = skippedLargeFiles;
       pending.lastError = null;
       pending.lastAttemptAt = manifest.syncedAt;
@@ -1745,6 +1849,7 @@ export class SyncEngine {
         );
         try {
           await this.storage.writeBytes(targetPath, fileBytes);
+          this.invalidateScanCache(targetPath);
           await this.saveEntryBaseSnapshot({ ...entry, logicalPath: targetPath }, fileBytes, rawRemoteBlob);
           restoredCount++;
           if (isConfigPath(targetPath, configDir)) {
