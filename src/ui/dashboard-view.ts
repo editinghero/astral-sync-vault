@@ -83,7 +83,7 @@ export class AstralDashboardView extends ItemView {
     const mode = this.plugin.syncEngine.getStartupMode();
     const isReadOnly = mode === "read-only";
     const isGitHub = s.primaryProvider === "github";
-    const pushLabel = isGitHub ? "Push" : "Sync";
+    const pushLabel = isGitHub ? "Push" : "Sync now";
     const scopes = Object.values(this.plugin.lockManager.getScopes());
     const unlockedCount = this.plugin.lockManager.getUnlockedScopeIds().length;
     const progress = this.plugin.getSyncProgress();
@@ -264,11 +264,11 @@ export class AstralDashboardView extends ItemView {
       .setName(pushLabel)
       .setDesc(
         isGitHub
-          ? "Encrypts and uploads your vault snapshot to GitHub."
-          : "Checks and syncs encrypted changes with Google Drive.",
+          ? "Press Push to initiate primary and secondary backup. Secondary backup is not auto-initiated."
+          : "Press Sync now to initiate primary and secondary backup. Secondary backup is not auto-initiated.",
       )
       .addButton((b) => {
-        b.setButtonText(remoteBusy ? `${pushLabel}...` : pushLabel).setDisabled(
+        b.setButtonText(remoteBusy ? (isGitHub ? "Pushing..." : "Syncing...") : pushLabel).setDisabled(
           isReadOnly || s.primaryProvider === "none" || remoteBusy,
         );
         if (mode === "edit" && s.primaryProvider !== "none" && !remoteBusy) b.setCta();

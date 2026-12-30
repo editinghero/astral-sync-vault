@@ -1065,25 +1065,20 @@ export default class AstralSyncPlugin extends Plugin {
         this.setProgress(true, 5, "Auto-syncing changed files to Google Drive...");
         const pushRes = await this.syncEngine.pushLocal({
           manual: false,
+          // Secondary backup is strictly manual (initiated via "Sync now" / "Push").
+          skipBackupToSecondary: true,
           onProgress: (pct, step) => this.setProgress(true, pct, step),
-          onSecondaryProgress: (pct, step) => this.setProgress(true, pct, step),
         });
         if (pushRes.pushed) {
           this.driveLocalDirty = false;
           this.setProgress(false, 100, "Google Drive up to date");
-          if (pushRes.uploadedBlobCount > 0) {
-            new Notice(
-              `Google Drive synced ${pushRes.uploadedBlobCount} changed block(s).${pushRes.secondaryBackedUp ? " Secondary updated." : ""}${pushRes.secondaryError ? ` Secondary failed: ${pushRes.secondaryError}` : ""}`,
-              pushRes.secondaryError ? 8000 : 3500,
-            );
-          }
         } else {
           this.setProgress(false, 0, "");
         }
       }
     } catch (err) {
       this.setProgress(false, 0, "");
-      new Notice(`Drive sync error: ${err instanceof Error ? err.message : String(err)}`);
+      this.state.pending.lastError = `Drive auto-sync error: ${err instanceof Error ? err.message : String(err)}`;
     } finally {
       this.activeActions.delete("remote-sync");
       this.drivePollInFlight = false;

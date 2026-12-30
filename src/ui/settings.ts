@@ -320,7 +320,7 @@ export class AstralSyncSettingTab extends PluginSettingTab {
         },
         {
           name: "Backup provider (optional, one-way)",
-          desc: "Defaults to None. Picking a provider opens its setup wizard right away. Pushes a one-way copy after each primary Push/Sync (must differ from primary).",
+          desc: "Defaults to None. Picking a provider opens its setup wizard right away. Secondary backup is not auto-initiated — press Push or Sync now to run primary and secondary backup.",
           control: {
             type: "dropdown",
             key: "secondaryProvider",
