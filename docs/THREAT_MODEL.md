@@ -1,0 +1,29 @@
+# Threat Model
+
+AstralSync has not had an independent security audit. Treat it as an early prototype until you have verified recovery on your own devices.
+
+## What Is Protected
+
+- Contents of locally locked notes, folders, vaults, and attachments on disk (`ASENC` v1, Argon2id + XChaCha20-Poly1305-IETF).
+- Contents of every uploaded file (locked and unlocked) when encrypted backup is enabled.
+- Remote filenames, folder layout, device IDs/names, revision metadata, and lock keyring inside encrypted sync manifests.
+- Passwords and raw data encryption keys (never written to disk or synced; only salts, KDF parameters, and wrapped DEKs are stored).
+
+## Risks and Trade-offs
+
+- **Remote host (GitHub / Google Drive)**: with encrypted backup enabled, the host sees ciphertext blobs with random names, approximate file sizes, file count, and sync timing. In unencrypted backup mode, unlocked files are uploaded as-is; individually locked files remain ciphertext.
+- **Local disk when locked**: file contents of locked items are ciphertext, but local filenames and folder names stay visible so Obsidian links and backlinks keep working.
+- **Tampering and truncation**: every 1 MiB chunk is authenticated with XChaCha20-Poly1305. AAD binds the magic bytes, full JSON header (`purpose`, `scopeId`, `chunkCount`, KDF parameters), chunk index, and final-chunk flag. Trailing bytes are rejected. Someone with write access to the remote can still delete ciphertext or replay older valid revisions.
+- **Offline password guessing**: Argon2id defaults to `64 MiB` and `3` iterations. The UI lockout (3 tries, 60s wait) slows casual device attempts only; weak passwords can still be guessed offline. Forgotten passwords cannot be recovered.
+- **While unlocked in Obsidian**: plaintext and keys exist in memory. Because editing runs inside Obsidian's normal editor via `Vault.read`/`cachedRead`/`modify`/`process`, other installed plugins that call `Vault.read` on an unlocked note can read its plaintext. `MetadataCache` reads raw disk bytes, so outgoing links inside locked files are not indexed while encrypted.
+- **OS backups, caches, and other sync tools**: Obsidian File Recovery, search indexes, keyboard caches, and external sync tools (iCloud, Syncthing, Dropbox, Obsidian Sync, Git) can retain plaintext copies.
+- **Device/ADB/root access**: a UI boot gate cannot stop someone with root, ADB, or DevTools access from editing plugin code or disabling the plugin. Actual disk encryption of locked items is what protects file contents at rest.
+- **Local tokens**: GitHub PATs / refresh tokens and Google OAuth tokens sit in `.obsidian/plugins/astralsync/data.json` on local disk and are excluded from sync.
+- **GitHub history trimming**: rewriting branch refs via GraphQL `updateRefs` with `beforeOid` prevents blind force-push overwrites, but GitHub may retain unreachable objects temporarily. It is not secure erasure.
+
+## Out of Scope
+
+- Password recovery or password rotation in `0.1.0` (the `keySlots[]` array leaves room for rotation later).
+- Hiding local filenames on disk.
+- Biometric unlock on Android/iOS (community plugins cannot exclude device PIN/pattern fallback).
+- Compromised operating systems or malicious installed plugins.

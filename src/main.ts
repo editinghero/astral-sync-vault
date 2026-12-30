@@ -1,0 +1,1494 @@
+import {
+  Notice,
+  Plugin,
+  TFile,
+  TFolder,
+  WorkspaceLeaf,
+  requestUrl,
+  type MarkdownView,
+  type OpenViewState,
+} from "obsidian";
+import {
+  DEFAULT_GDRIVE_POLL_SECONDS,
+  DEFAULT_GITHUB_COOLDOWN_SECONDS,
+  DEFAULT_KDF_MEM_LIMIT,
+  DEFAULT_KDF_OPS_LIMIT,
+  DEFAULT_KEEP_LAST_COMMITS,
+  type DiffAction,
+  type DiffRow,
+  type HttpClient,
+  type LockScopeRecord,
+  type PersistedPluginState,
+  type StartupMode,
+  type SyncManifest,
+  type SyncStatus,
+} from "./types";
+import { bytesEqual, normalizeVaultPath, utf8Decode } from "./crypto/encoding";
+import { createBootGateHeader, randomUuid, zeroBytes } from "./crypto/envelope";
+import { createEncryptedExportArchive } from "./crypto/export-archive";
+import {
+  detectLockStateFromBytes,
+  isPathWithinScope,
+  LockManager,
+} from "./lock/lock-manager";
+import { ObsidianVaultStorage } from "./storage/obsidian-storage";
+import { createObsidianHttpClient } from "./sync/http";
+import { shouldIgnoreVaultPath, SyncEngine } from "./sync/engine";
+import { GitHubSyncProvider } from "./sync/providers/github";
+import { GoogleDriveSyncProvider } from "./sync/providers/gdrive";
+import type { SyncProvider } from "./sync/providers/types";
+import { BootGateOverlay } from "./ui/boot-gate";
+import { ObsidianEditorBridge } from "./ui/editor-bridge";
+import { ExplorerMaskManager } from "./ui/explorer-mask";
+import {
+  CommitPickerModal,
+  ConfirmDestructiveModal,
+  DiffPreviewModal,
+  DiffTableModal,
+  GuideModal,
+  LockPasswordModal,
+  NotePickerModal,
+  PasswordPromptModal,
+  PendingListModal,
+  SetupWizardModal,
+  WarningsModal,
+} from "./ui/modals";
+import {
+  ASTRAL_DASHBOARD_VIEW_TYPE,
+  AstralDashboardView,
+} from "./ui/dashboard-view";
+import { AstralSyncSettingTab } from "./ui/settings";
+
+function createDefaultState(deviceId: string): PersistedPluginState {
+  return {
+    settings: {
+      device: {
+        deviceId,
+        deviceName: "Obsidian Device",
+      },
+      kdf: {
+        opsLimit: DEFAULT_KDF_OPS_LIMIT,
+        memLimit: DEFAULT_KDF_MEM_LIMIT,
+      },
+      setupCompleted: false,
+      encryptedBackup: true,
+      useSamePasswordForLocks: true,
+      bootGateHeader: null,
+      bootFailedAttempts: 0,
+      bootLockoutUntil: 0,
+      promptStartupMode: true,
+      idleLockMinutes: 10,
+      primaryProvider: "github",
+      secondaryProvider: "gdrive",
+      github: {
+        authMethod: "pat",
+        clientId: "",
+        owner: "",
+        repo: "",
+        branch: "main",
+        token: "",
+        refreshToken: "",
+        tokenExpiresAt: 0,
+        connectedUser: "",
+        keepLastNCommits: DEFAULT_KEEP_LAST_COMMITS,
+        cooldownSeconds: DEFAULT_GITHUB_COOLDOWN_SECONDS,
+      },
+      gdrive: {
+        clientId: "",
+        clientSecret: "",
+        accessToken: "",
+        refreshToken: "",
+        tokenExpiresAt: 0,
+        rootFolderId: "",
+        startPageToken: "",
+        pollIntervalSeconds: DEFAULT_GDRIVE_POLL_SECONDS,
+      },
+      lastSyncedRevisionId: null,
+      lastPushedRevisionId: null,
+      lastSyncedAt: null,
+      lastSyncedByDevice: null,
+      lastSyncedByDeviceId: null,
+      lastRemoteHeadRefSha: null,
+      paused: false,
+    },
+    locks: {},
+    baseManifest: null,
+    pending: {
+      queuedConflicts: [],
+      pendingLocalChanges: [],
+      lastAutoApplied: [],
+      lastError: null,
+      lastAttemptAt: null,
+      rateLimitedUntil: 0,
+    },
+    sessionActiveUnlocked: false,
+    sessionUnlockedAt: null,
+  };
+}
+
+export default class AstralSyncPlugin extends Plugin {
+  state!: PersistedPluginState;
+  storage!: ObsidianVaultStorage;
+  lockManager!: LockManager;
+  syncEngine!: SyncEngine;
+  httpClient!: HttpClient;
+  editorBridge!: ObsidianEditorBridge;
+  explorerMask!: ExplorerMaskManager;
+  private bootGate: BootGateOverlay | null = null;
+
+  private statusBarEl!: HTMLElement;
+  private driveTimerId: number | null = null;
+  private idleTimerId: number | null = null;
+  private lastActiveFilePath = "";
+  private sessionMainPassword = ""; // memory-only, cleared on lockAll/unload/idle
+  private syncProgress: { active: boolean; percent: number; step: string } = {
+    active: false,
+    percent: 0,
+    step: "",
+  };
+  private unlockPromptInFlight = false;
+  private origOpenFile: ((file: TFile, openState?: OpenViewState) => Promise<void>) | null = null;
+
+  override async onload(): Promise<void> {
+    await this.loadPluginState();
+    this.storage = new ObsidianVaultStorage(this.app);
+    this.httpClient = createObsidianHttpClient(requestUrl);
+    this.lockManager = new LockManager(this.state.locks, {
+      deletedScopeIds: this.state.deletedScopeIds,
+      previousSessionActiveUnlocked: this.state.sessionActiveUnlocked,
+    });
+    this.editorBridge = new ObsidianEditorBridge(
+      this.app,
+      this.lockManager,
+      () => this.syncEngine?.getStartupMode() === "read-only",
+    );
+    this.editorBridge.enable();
+    this.installOpenFileGuard();
+
+    this.explorerMask = new ExplorerMaskManager({
+      app: this.app,
+      lockManager: this.lockManager,
+      getStatusText: () => this.getCompactStatusText(),
+      getStatusClass: () => `astralsync-badge-${this.syncEngine.getStatus()}`,
+      getActionLabel: () =>
+        this.state.settings.primaryProvider === "github" ? "Push" : "Sync",
+      onClickLockedScope: (scope) => {
+        void this.unlockScopeAndRefresh(scope);
+      },
+      onOpenHome: () => {
+        void this.openDashboard();
+      },
+      onPrimaryAction: () => {
+        void this.syncNowManual();
+      },
+    });
+
+    this.syncEngine = new SyncEngine({
+      storage: this.storage,
+      lockManager: this.lockManager,
+      getSettings: () => this.state.settings,
+      getPending: () => this.state.pending,
+      getBaseManifest: () => this.state.baseManifest,
+      setBaseManifest: (m) => {
+        this.state.baseManifest = m;
+      },
+      persistState: () => this.savePluginState(),
+      onStatusChange: (status, msg) => this.updateStatusBar(status, msg),
+    });
+
+    this.rebuildProviders();
+
+    if (this.state.sessionDirtyWriteInProgress) {
+      this.state.sessionDirtyWriteInProgress = false;
+      this.state.sessionActiveUnlocked = false;
+      this.state.sessionUnlockedAt = null;
+      await this.savePluginState();
+      new Notice("Recovered from an interrupted save. Everything is locked; check backups if needed.", 7000);
+    } else if (this.state.sessionActiveUnlocked) {
+      // Normal close/OS kill while unlocked: silently ensure locked on next launch (no false crash alarm!).
+      this.state.sessionActiveUnlocked = false;
+      this.state.sessionUnlockedAt = null;
+      await this.savePluginState();
+    }
+    this.lockManager.clearCrashRecoveryFlag();
+
+    this.registerView(
+      ASTRAL_DASHBOARD_VIEW_TYPE,
+      (leaf) => new AstralDashboardView(leaf, this),
+    );
+
+    this.statusBarEl = this.addStatusBarItem();
+    this.statusBarEl.addClass("astralsync-status-bar");
+    this.statusBarEl.addEventListener("click", () => void this.openDashboard());
+    this.updateStatusBar(this.syncEngine.getStatus());
+
+    this.addRibbonIcon("shield", "AstralSync", () => {
+      void this.openDashboard();
+    });
+
+    this.registerCommands();
+    this.registerFileMenu();
+    this.addSettingTab(new AstralSyncSettingTab(this.app, this));
+
+    const clearOnExit = () => {
+      this.sessionMainPassword = "";
+      this.lockManager.lockAll();
+      this.syncEngine.clearSyncKey();
+      this.state.sessionActiveUnlocked = false;
+      this.state.sessionUnlockedAt = null;
+      void this.savePluginState();
+    };
+    this.registerDomEvent(window, "beforeunload", clearOnExit);
+    this.registerDomEvent(window, "pagehide", clearOnExit);
+
+    // Enforce Read-only preview mode AND prompt unlock when opening locked notes!
+    this.registerEvent(
+      this.app.workspace.on("file-open", async (file) => {
+        if (!file || !(file instanceof TFile)) return;
+        this.lastActiveFilePath = file.path;
+        if (this.syncEngine.getStartupMode() === "read-only") {
+          await this.enforceReadOnlyViews();
+        }
+        const bytes = await this.storage.readBytes(file.path);
+        const det = detectLockStateFromBytes(file.path, bytes);
+        if (det.lockState === "locked" && det.scopeId && !this.lockManager.isScopeUnlocked(det.scopeId)) {
+          if (this.unlockPromptInFlight) return;
+          this.unlockPromptInFlight = true;
+          try {
+            const ok = await this.promptUnlockFile(file.path);
+            if (ok) {
+              await this.reloadOpenViewsForPath(file.path);
+            }
+          } finally {
+            this.unlockPromptInFlight = false;
+          }
+        }
+      }),
+    );
+
+    this.registerEvent(
+      this.app.workspace.on("layout-change", () => {
+        this.explorerMask.update();
+        if (this.syncEngine.getStartupMode() === "read-only") {
+          void this.enforceReadOnlyViews();
+        }
+      }),
+    );
+
+    // Idle auto-lock check every 30s
+    this.idleTimerId = window.setInterval(async () => {
+      const locked = this.lockManager.checkIdleLock(
+        this.state.settings.idleLockMinutes,
+      );
+      if (locked) {
+        this.sessionMainPassword = "";
+        await this.markSessionLockState(false);
+        this.refreshLockedViews();
+        new Notice("AstralSync auto-locked after idle timeout.");
+      }
+    }, 30_000);
+    this.registerInterval(this.idleTimerId);
+
+    this.app.workspace.onLayoutReady(() => {
+      this.explorerMask.attach();
+      if (!this.state.settings.setupCompleted) {
+        this.openSetupWizard();
+      } else {
+        this.launchStartupOverlay();
+      }
+    });
+  }
+
+  private launchStartupOverlay(): void {
+    const requirePassword =
+      this.state.settings.encryptedBackup !== false &&
+      Boolean(this.state.settings.bootGateHeader);
+    const showModeStep = this.state.settings.promptStartupMode;
+    if (!requirePassword && !showModeStep) {
+      this.applyStartupMode("edit");
+      return;
+    }
+    this.bootGate?.destroy();
+    this.bootGate = new BootGateOverlay({
+      getHeader: () => this.state.settings.bootGateHeader,
+      getLockoutState: () => ({
+        failedAttempts: this.state.settings.bootFailedAttempts ?? 0,
+        lockoutUntil: this.state.settings.bootLockoutUntil ?? 0,
+      }),
+      saveLockoutState: async (next) => {
+        this.state.settings.bootFailedAttempts = next.failedAttempts;
+        this.state.settings.bootLockoutUntil = next.lockoutUntil;
+        await this.savePluginState();
+      },
+      onComplete: ({ password, mode }) => {
+        this.bootGate = null;
+        if (password) {
+          this.sessionMainPassword = password;
+          if (this.state.settings.encryptedBackup !== false) {
+            void this.syncEngine.initializeOrUnlockSyncKey(password).catch(() => undefined);
+          }
+        }
+        this.applyStartupMode(mode);
+      },
+    });
+    this.bootGate.show({ requirePassword, showModeStep });
+  }
+
+  override onunload(): void {
+    this.bootGate?.destroy();
+    this.bootGate = null;
+    this.stopAutoDriveTimer();
+    this.uninstallOpenFileGuard();
+    this.explorerMask.detach();
+    this.editorBridge.disable();
+    document.body.classList.remove("astralsync-readonly");
+    this.sessionMainPassword = "";
+    this.lockManager.lockAll();
+    this.syncEngine.clearSyncKey();
+    void this.markSessionLockState(false);
+  }
+
+  getSyncProgress(): { active: boolean; percent: number; step: string } {
+    return this.syncProgress;
+  }
+
+  private setProgress(active: boolean, percent: number, step: string): void {
+    this.syncProgress = { active, percent, step };
+    this.refreshDashboards();
+    this.explorerMask?.update();
+  }
+
+  private getCompactStatusText(): string {
+    const status = this.syncEngine?.getStatus() ?? "local-only";
+    const pendingCount = this.state.pending.pendingLocalChanges.length;
+    const conflictCount = this.state.pending.queuedConflicts.length;
+    if (this.syncProgress.active) {
+      return `Syncing ${this.syncProgress.percent}%`;
+    }
+    if (status === "synced") return "Synced";
+    if (status === "conflict") return `Conflict (${conflictCount})`;
+    if (status === "pending") return `Not synced (${pendingCount})`;
+    if (status === "read-only") return "Read-only";
+    if (status === "error") return "Sync error";
+    return "Local only";
+  }
+
+  async loadPluginState(): Promise<void> {
+    const raw = (await this.loadData()) as Partial<PersistedPluginState> | null;
+    const def = createDefaultState(await randomUuid());
+    if (!raw) {
+      this.state = def;
+      return;
+    }
+    this.state = {
+      ...def,
+      ...raw,
+      settings: {
+        ...def.settings,
+        ...(raw.settings ?? {}),
+        device: {
+          ...def.settings.device,
+          ...(raw.settings?.device ?? {}),
+        },
+        kdf: {
+          ...def.settings.kdf,
+          ...(raw.settings?.kdf ?? {}),
+        },
+        github: {
+          ...def.settings.github,
+          ...(raw.settings?.github ?? {}),
+        },
+        gdrive: {
+          ...def.settings.gdrive,
+          ...(raw.settings?.gdrive ?? {}),
+        },
+      },
+      pending: {
+        ...def.pending,
+        ...(raw.pending ?? {}),
+      },
+    };
+  }
+
+  async savePluginState(): Promise<void> {
+    this.state.locks = this.lockManager.getScopes();
+    this.state.deletedScopeIds = this.lockManager.getDeletedScopeIds();
+    await this.saveData(this.state);
+  }
+
+  private async markSessionLockState(unlocked: boolean): Promise<void> {
+    this.state.sessionActiveUnlocked = unlocked;
+    this.state.sessionUnlockedAt = unlocked ? new Date().toISOString() : null;
+    await this.savePluginState();
+  }
+
+  private makeProvider(kind: "github" | "gdrive" | "none"): SyncProvider | null {
+    if (kind === "github") {
+      return new GitHubSyncProvider(
+        () => this.state.settings.github,
+        this.httpClient,
+        undefined,
+        () => this.savePluginState(),
+      );
+    }
+    if (kind === "gdrive") {
+      return new GoogleDriveSyncProvider(
+        () => this.state.settings.gdrive,
+        () => this.savePluginState(),
+        this.httpClient,
+      );
+    }
+    return null;
+  }
+
+  rebuildProviders(): void {
+    const primary = this.makeProvider(this.state.settings.primaryProvider);
+    const secondary = this.makeProvider(this.state.settings.secondaryProvider);
+    this.syncEngine.setProviders(primary, secondary);
+    this.explorerMask?.update();
+  }
+
+  refreshExplorerMask(): void {
+    this.explorerMask?.update();
+  }
+
+  openSetupWizard(): void {
+    this.closeSettingsIfOpen();
+    new SetupWizardModal(this.app, {
+      http: this.httpClient,
+      initialProvider: this.state.settings.primaryProvider,
+      deviceName: this.state.settings.device.deviceName,
+      github: {
+        authMethod: this.state.settings.github.authMethod,
+        clientId: this.state.settings.github.clientId,
+        owner: this.state.settings.github.owner,
+        repo: this.state.settings.github.repo,
+        branch: this.state.settings.github.branch || "main",
+        token: this.state.settings.github.token,
+      },
+      gdrive: {
+        clientId: this.state.settings.gdrive.clientId,
+      },
+      onFinish: async (res) => {
+        const s = this.state.settings;
+        s.device.deviceName = res.deviceName;
+        s.primaryProvider = res.provider;
+        s.useSamePasswordForLocks = res.useSamePasswordForLocks;
+        s.github = {
+          ...s.github,
+          authMethod: res.github.authMethod,
+          clientId: res.github.clientId,
+          owner: res.github.owner,
+          repo: res.github.repo,
+          branch: res.github.branch || "main",
+          token: res.github.token,
+          refreshToken: res.github.refreshToken ?? s.github.refreshToken,
+          tokenExpiresAt: res.github.tokenExpiresAt ?? s.github.tokenExpiresAt,
+          connectedUser: res.github.connectedUser ?? s.github.connectedUser,
+          keepLastNCommits: res.keepLastNCommits,
+        };
+        if (res.gdriveClientId) {
+          s.gdrive.clientId = res.gdriveClientId;
+        }
+        s.encryptedBackup = res.encryptedBackup;
+        this.rebuildProviders();
+        this.sessionMainPassword = res.encryptedBackup ? res.mainPassword : "";
+        if (res.encryptedBackup && res.mainPassword) {
+          this.state.settings.bootGateHeader = await createBootGateHeader(
+            res.mainPassword,
+            s.kdf.opsLimit,
+            s.kdf.memLimit,
+          );
+          if (res.provider === "github") {
+            await this.syncEngine.initializeOrUnlockSyncKey(res.mainPassword);
+            if (!res.remoteExists) {
+              try {
+                await this.syncEngine.pushLocal({ manual: true, ignoreCooldown: true });
+              } catch (err) {
+                new Notice(
+                  `Repo connected. Tap Push when ready (${err instanceof Error ? err.message : String(err)}).`,
+                  6000,
+                );
+              }
+            }
+          }
+        } else {
+          this.state.settings.bootGateHeader = null;
+          this.syncEngine.clearSyncKey();
+          if (res.provider === "github" && !res.remoteExists) {
+            try {
+              await this.syncEngine.pushLocal({ manual: true, ignoreCooldown: true });
+            } catch (err) {
+              new Notice(
+                `Repo connected. Tap Push when ready (${err instanceof Error ? err.message : String(err)}).`,
+                6000,
+              );
+            }
+          }
+        }
+
+        s.setupCompleted = true;
+        await this.savePluginState();
+        this.explorerMask.update();
+        await this.openDashboard();
+        new Notice(
+          res.provider === "github"
+            ? "Setup complete."
+            : res.provider === "gdrive"
+              ? "Setup complete. Finish Google sign-in in Settings."
+              : "Setup complete (local only).",
+        );
+      },
+    }).open();
+  }
+
+  private async enforceReadOnlyViews(): Promise<void> {
+    const isRO = this.syncEngine.getStartupMode() === "read-only";
+    document.body.classList.toggle("astralsync-readonly", isRO);
+    if (!isRO) return;
+    const leaves = this.app.workspace.getLeavesOfType("markdown");
+    for (const leaf of leaves) {
+      const state = leaf.getViewState();
+      if (state.state && (state.state as { mode?: string }).mode !== "preview") {
+        await leaf.setViewState({
+          ...state,
+          state: { ...(state.state as Record<string, unknown>), mode: "preview" },
+        });
+      }
+    }
+  }
+
+  private applyStartupMode(mode: StartupMode): void {
+    this.syncEngine.setStartupMode(mode);
+    void this.enforceReadOnlyViews();
+    void this.openDashboard();
+    if (mode === "read-only") {
+      this.stopAutoDriveTimer();
+      new Notice("Read-only mode active.");
+      return;
+    }
+    if (mode === "pull") {
+      this.stopAutoDriveTimer();
+      void this.pullAndShowDifferences();
+      return;
+    }
+    this.restartAutoDriveTimer();
+  }
+
+  setStartupModeFromUi(mode: StartupMode): void {
+    this.syncEngine.setStartupMode(mode);
+    void this.enforceReadOnlyViews();
+    if (mode === "read-only") {
+      this.stopAutoDriveTimer();
+      new Notice("Read-only mode.");
+    } else if (mode === "pull") {
+      this.stopAutoDriveTimer();
+      void this.pullAndShowDifferences();
+    } else {
+      this.restartAutoDriveTimer();
+      new Notice("Edit mode.");
+    }
+    this.refreshDashboards();
+    this.explorerMask?.update();
+  }
+
+  restartAutoDriveTimer(): void {
+    this.stopAutoDriveTimer();
+    if (
+      this.syncEngine.getStartupMode() !== "edit" ||
+      this.state.settings.primaryProvider !== "gdrive" ||
+      this.state.settings.paused
+    ) {
+      return;
+    }
+    const ms = Math.max(10, this.state.settings.gdrive.pollIntervalSeconds || 15) * 1000;
+    this.driveTimerId = window.setInterval(() => {
+      if (!this.syncEngine.hasSyncKey() || this.state.settings.paused) return;
+      void this.syncEngine.runAutoDrivePullStep().catch((err) => {
+        new Notice(`Drive sync error: ${err instanceof Error ? err.message : String(err)}`);
+      });
+    }, ms);
+    this.registerInterval(this.driveTimerId);
+  }
+
+  private stopAutoDriveTimer(): void {
+    if (this.driveTimerId !== null) {
+      window.clearInterval(this.driveTimerId);
+      this.driveTimerId = null;
+    }
+  }
+
+  private updateStatusBar(status: SyncStatus, message?: string): void {
+    if (this.statusBarEl) {
+      this.statusBarEl.empty();
+      const badge = this.statusBarEl.createSpan({
+        cls: `astralsync-badge astralsync-badge-${status}`,
+        text: `AstralSync: ${this.getCompactStatusText()}`,
+      });
+      if (message) badge.setAttribute("aria-label", message);
+    }
+    this.refreshDashboards();
+    this.explorerMask?.update();
+  }
+
+  private refreshDashboards(): void {
+    const leaves = this.app.workspace.getLeavesOfType(ASTRAL_DASHBOARD_VIEW_TYPE);
+    for (const leaf of leaves) {
+      if (leaf.view instanceof AstralDashboardView) {
+        void leaf.view.refresh();
+      }
+    }
+  }
+
+  private closeSettingsIfOpen(): void {
+    const appWithSetting = this.app as unknown as {
+      setting?: { close?: () => void };
+    };
+    try {
+      appWithSetting.setting?.close?.();
+    } catch {
+      // ignore
+    }
+  }
+
+  async openDashboard(): Promise<void> {
+    // Always close Settings modal first so the dashboard actually comes to the front on mobile!
+    this.closeSettingsIfOpen();
+    await new Promise((r) => window.setTimeout(r, 30));
+    const existing = this.app.workspace.getLeavesOfType(ASTRAL_DASHBOARD_VIEW_TYPE);
+    if (existing.length > 0) {
+      this.app.workspace.revealLeaf(existing[0]);
+      this.app.workspace.setActiveLeaf(existing[0], { focus: true });
+      if (existing[0].view instanceof AstralDashboardView) {
+        await existing[0].view.refresh();
+      }
+      return;
+    }
+    const leaf = this.app.workspace.getLeaf("tab");
+    await leaf.setViewState({
+      type: ASTRAL_DASHBOARD_VIEW_TYPE,
+      active: true,
+    });
+    this.app.workspace.revealLeaf(leaf);
+    this.app.workspace.setActiveLeaf(leaf, { focus: true });
+  }
+
+  openSettingsTab(): void {
+    const appWithSetting = this.app as unknown as {
+      setting?: { open: () => void; openTabById: (id: string) => void };
+    };
+    appWithSetting.setting?.open();
+    appWithSetting.setting?.openTabById("astralsync");
+  }
+
+  openWarningsModal(): void {
+    new WarningsModal(this.app).open();
+  }
+
+  openGuideModal(): void {
+    new GuideModal(this.app).open();
+  }
+
+  getTargetNoteForLock(): string {
+    return this.app.workspace.getActiveFile()?.path ?? this.lastActiveFilePath;
+  }
+
+  listVaultFolders(): string[] {
+    const out: string[] = [];
+    for (const item of this.app.vault.getAllLoadedFiles()) {
+      if (item instanceof TFolder && item.path && item.path !== "/") {
+        if (!item.path.startsWith(".obsidian") && !item.path.startsWith(".trash")) {
+          out.push(item.path);
+        }
+      }
+    }
+    return out.sort();
+  }
+
+  openNotePickerForLock(files: string[]): void {
+    new NotePickerModal(this.app, files, (picked) => {
+      void this.lockTarget("note", picked);
+    }).open();
+  }
+
+  private async reloadOpenViewsForPath(targetPath?: string): Promise<void> {
+    const leaves = this.app.workspace.getLeavesOfType("markdown");
+    for (const leaf of leaves) {
+      const view = leaf.view as MarkdownView;
+      const fp = view.file?.path;
+      if (!fp) continue;
+      if (!targetPath || fp === targetPath || fp.startsWith(`${targetPath}/`)) {
+        const anyLeaf = leaf as unknown as { rebuildView?: () => Promise<void> };
+        if (typeof anyLeaf.rebuildView === "function") {
+          await anyLeaf.rebuildView();
+        }
+      }
+    }
+  }
+
+  refreshLockedViews(): void {
+    this.detachAllLockedMarkdownViews();
+    this.explorerMask.update();
+    this.refreshDashboards();
+  }
+
+  private installOpenFileGuard(): void {
+    if (this.origOpenFile) return;
+    const proto = WorkspaceLeaf.prototype as unknown as {
+      openFile: (file: TFile, openState?: OpenViewState) => Promise<void>;
+    };
+    const orig = proto.openFile;
+    this.origOpenFile = orig;
+    const plugin = this;
+    proto.openFile = function (this: WorkspaceLeaf, file: TFile, openState?: OpenViewState): Promise<void> {
+      if (plugin.bootGate?.isLocked()) {
+        return Promise.resolve();
+      }
+      if (file && file.path) {
+        const blockingScope = plugin.lockManager.findLockedBlockingScope(file.path);
+        if (blockingScope) {
+          // Block opening from File Explorer, Quick Switcher, Search, Links, or Bookmarks until unlocked.
+          if (!plugin.unlockPromptInFlight) {
+            plugin.unlockPromptInFlight = true;
+            const leafRef = this;
+            void plugin.unlockScopeAndRefresh(blockingScope).then((ok) => {
+              plugin.unlockPromptInFlight = false;
+              if (ok) {
+                void orig.call(leafRef, file, openState);
+              }
+            });
+          }
+          return Promise.resolve();
+        }
+      }
+      return orig.call(this, file, openState);
+    };
+  }
+
+  private uninstallOpenFileGuard(): void {
+    if (!this.origOpenFile) return;
+    const proto = WorkspaceLeaf.prototype as unknown as {
+      openFile: (file: TFile, openState?: OpenViewState) => Promise<void>;
+    };
+    proto.openFile = this.origOpenFile;
+    this.origOpenFile = null;
+  }
+
+  private detachOpenViewsForScope(scope: LockScopeRecord): void {
+    const leaves = this.app.workspace.getLeavesOfType("markdown");
+    for (const leaf of leaves) {
+      const view = leaf.view as MarkdownView;
+      const fp = view.file?.path;
+      if (!fp) continue;
+      if (isPathWithinScope(fp, scope)) {
+        leaf.detach();
+      }
+    }
+  }
+
+  private detachAllLockedMarkdownViews(): void {
+    const leaves = this.app.workspace.getLeavesOfType("markdown");
+    for (const leaf of leaves) {
+      const view = leaf.view as MarkdownView;
+      const fp = view.file?.path;
+      if (!fp) continue;
+      if (this.lockManager.findLockedBlockingScope(fp)) {
+        leaf.detach();
+      }
+    }
+  }
+
+  private async unlockScopeAndRefresh(scope: LockScopeRecord): Promise<boolean> {
+    const label =
+      scope.scopeType === "vault"
+        ? "vault"
+        : scope.scopeType === "folder"
+          ? "folder"
+          : "note";
+    const ok = await this.promptUnlockScope(scope.scopeId, label);
+    if (ok) {
+      this.explorerMask.update();
+      await this.reloadOpenViewsForPath(scope.scopeType === "vault" ? undefined : scope.targetPath);
+    }
+    return ok;
+  }
+
+  async promptUnlockScope(scopeId: string, label: string): Promise<boolean> {
+    const pw = await this.askPassword({
+      title: `Unlock ${label}`,
+      subtitle: "Decrypts temporarily in memory only. Closing Obsidian locks everything again.",
+      delayHintMs: this.lockManager.getWrongPasswordDelayMs(scopeId),
+    });
+    if (!pw) return false;
+    try {
+      await this.lockManager.unlockScope(scopeId, pw);
+      if (this.state.settings.useSamePasswordForLocks && !this.sessionMainPassword) {
+        this.sessionMainPassword = pw;
+      }
+      await this.markSessionLockState(true);
+      this.updateStatusBar(this.syncEngine.getStatus());
+      new Notice(`Unlocked ${label}.`);
+      return true;
+    } catch (err) {
+      new Notice(`Unlock failed: ${err instanceof Error ? err.message : String(err)}`);
+      return false;
+    }
+  }
+
+  async removeLockScopeWithBackup(scopeId: string): Promise<void> {
+    if (this.syncEngine.getStartupMode() === "read-only") {
+      new Notice("Read-only mode disables changes.");
+      return;
+    }
+    const scope = this.lockManager.getScope(scopeId);
+    if (!scope) return;
+    const confirmed = await new Promise<boolean>((resolve) => {
+      new ConfirmDestructiveModal(this.app, {
+        title: "Remove lock (decrypt to normal files)",
+        message:
+          "Files encrypted under this lock will be decrypted back to normal readable files on disk. Encrypted backups are saved first.",
+        onConfirm: resolve,
+      }).open();
+    });
+    if (!confirmed) return;
+    const allFiles = await this.storage.listVaultFiles();
+    const matchingEncrypted: string[] = [];
+    for (const filePath of allFiles) {
+      if (shouldIgnoreVaultPath(filePath)) continue;
+      const raw = await this.storage.readBytes(filePath);
+      const det = detectLockStateFromBytes(filePath, raw);
+      if (det.lockState === "locked" && det.scopeId === scopeId) {
+        matchingEncrypted.push(filePath);
+      }
+    }
+
+    if (matchingEncrypted.length > 0 && !this.lockManager.isScopeUnlocked(scopeId)) {
+      const ok = await this.promptUnlockScope(scopeId, scope.scopeType);
+      if (!ok) return;
+    }
+
+    let count = 0;
+    for (const filePath of matchingEncrypted) {
+      const raw = await this.storage.readBytes(filePath);
+      await this.storage.backupFile(filePath, "pre-unlock-remove");
+      const dec = await this.lockManager.decryptFileBytesInMemory(filePath, raw);
+      try {
+        await this.storage.writeBytes(filePath, dec.plaintext);
+        count++;
+      } finally {
+        zeroBytes(dec.plaintext);
+      }
+    }
+    this.lockManager.removeScope(scopeId);
+    await this.savePluginState();
+    this.refreshLockedViews();
+    this.updateStatusBar(this.syncEngine.getStatus());
+    new Notice(
+      count > 0
+        ? `Removed lock from ${count} file(s). Backups saved.`
+        : "Removed stale lock entry (no encrypted files left for it).",
+    );
+  }
+
+  private registerCommands(): void {
+    // Minimal everyday commands only.
+    this.addCommand({
+      id: "open-home",
+      name: "Open home",
+      callback: () => void this.openDashboard(),
+    });
+    this.addCommand({
+      id: "push-or-sync",
+      name: "Push / Sync",
+      callback: () => void this.syncNowManual(),
+    });
+    this.addCommand({
+      id: "pull",
+      name: "Pull",
+      callback: () => void this.pullAndShowDifferences(),
+    });
+    this.addCommand({
+      id: "lock-note",
+      name: "Lock note",
+      callback: async () => {
+        const active = this.getTargetNoteForLock();
+        if (active) {
+          await this.lockTarget("note", active);
+        } else {
+          const files = (await this.storage.listVaultFiles()).filter((f) => !shouldIgnoreVaultPath(f));
+          this.openNotePickerForLock(files);
+        }
+      },
+    });
+    this.addCommand({
+      id: "lock-vault",
+      name: "Lock vault",
+      callback: () => void this.lockTarget("vault", ""),
+    });
+    this.addCommand({
+      id: "lock-all",
+      name: "Lock all",
+      callback: () => void this.lockAllNow(),
+    });
+    this.addCommand({
+      id: "export",
+      name: "Export backup",
+      callback: () => void this.runEncryptedExport(),
+    });
+    this.addCommand({
+      id: "pause-resume",
+      name: "Pause / Resume",
+      callback: async () => {
+        this.state.settings.paused = !this.state.settings.paused;
+        await this.savePluginState();
+        this.restartAutoDriveTimer();
+        new Notice(this.state.settings.paused ? "Paused." : "Resumed.");
+      },
+    });
+  }
+
+  async openCommitRecoveryPicker(): Promise<void> {
+    if (this.syncEngine.getStartupMode() === "read-only") {
+      new Notice("Switch to Edit mode to browse remote commits.");
+      return;
+    }
+    const provider = this.syncEngine.getPrimaryProvider();
+    if (!provider || !provider.listCommits) {
+      new Notice("Commit history picker is only available for GitHub.");
+      return;
+    }
+    if (!(await this.ensureSyncKeyUnlocked())) return;
+    try {
+      const commits = await provider.listCommits(30);
+      new CommitPickerModal(this.app, commits, (sha) => {
+        void this.pullCommitAndReview(sha);
+      }).open();
+    } catch (err) {
+      new Notice(`Failed to load commits: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  private async pullCommitAndReview(refSha: string): Promise<void> {
+    this.setProgress(true, 10, `Loading ${refSha.slice(0, 7)}...`);
+    try {
+      const result = await this.syncEngine.checkRemoteAtRef(refSha, (pct, step) => {
+        this.setProgress(true, pct, step);
+      });
+      this.setProgress(false, 100, result.hasDifferences ? "Review commit" : "Matches local");
+      if (!result.hasDifferences || !result.remoteManifest) {
+        new Notice("This commit matches your local files.");
+        return;
+      }
+      this.openDiffModal(result.revisionCheck.message, result.diffRows, result.remoteManifest, refSha);
+    } catch (err) {
+      this.setProgress(false, 0, "");
+      new Notice(`Commit load failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  private registerFileMenu(): void {
+    this.registerEvent(
+      this.app.workspace.on("file-menu", (menu, abstractFile) => {
+        if (abstractFile instanceof TFile) {
+          const existingScope = this.lockManager.getEffectiveScopeForPath(abstractFile.path);
+          if (existingScope && existingScope.scopeType === "note") {
+            const isOpen = this.lockManager.isScopeUnlocked(existingScope.scopeId);
+            menu.addItem((item) =>
+              item
+                .setTitle(isOpen ? "Lock note" : "Unlock note")
+                .setIcon("lock")
+                .onClick(() => {
+                  if (isOpen) {
+                    this.lockManager.lockScope(existingScope.scopeId);
+                    this.refreshLockedViews();
+                  } else {
+                    void this.unlockScopeAndRefresh(existingScope);
+                  }
+                }),
+            );
+            menu.addItem((item) =>
+              item
+                .setTitle("Remove lock")
+                .setIcon("unlock")
+                .onClick(() => void this.removeLockScopeWithBackup(existingScope.scopeId)),
+            );
+          } else {
+            menu.addItem((item) =>
+              item
+                .setTitle("Lock note")
+                .setIcon("lock")
+                .onClick(() => void this.lockTarget("note", abstractFile.path)),
+            );
+          }
+        } else if (abstractFile instanceof TFolder) {
+          const folderScope = Object.values(this.lockManager.getScopes()).find(
+            (s) => s.scopeType === "folder" && s.targetPath === abstractFile.path,
+          );
+          if (folderScope) {
+            const isOpen = this.lockManager.isScopeUnlocked(folderScope.scopeId);
+            menu.addItem((item) =>
+              item
+                .setTitle(isOpen ? "Lock folder" : "Unlock folder")
+                .setIcon("lock")
+                .onClick(() => {
+                  if (isOpen) {
+                    this.lockManager.lockScope(folderScope.scopeId);
+                    this.refreshLockedViews();
+                  } else {
+                    void this.unlockScopeAndRefresh(folderScope);
+                  }
+                }),
+            );
+            menu.addItem((item) =>
+              item
+                .setTitle("Remove folder lock")
+                .setIcon("unlock")
+                .onClick(() => void this.removeLockScopeWithBackup(folderScope.scopeId)),
+            );
+          } else {
+            menu.addItem((item) =>
+              item
+                .setTitle("Lock folder")
+                .setIcon("lock")
+                .onClick(() => void this.lockTarget("folder", abstractFile.path)),
+            );
+          }
+        }
+      }),
+    );
+  }
+
+  async lockAllNow(): Promise<void> {
+    this.sessionMainPassword = "";
+    this.lockManager.lockAll();
+    this.syncEngine.clearSyncKey();
+    await this.markSessionLockState(false);
+    this.refreshLockedViews();
+    this.updateStatusBar(this.syncEngine.getStatus());
+    new Notice("All items locked.");
+  }
+
+  private async askPassword(opts: {
+    title: string;
+    subtitle: string;
+    confirmMode?: boolean;
+    delayHintMs?: number;
+  }): Promise<string | null> {
+    return new Promise((resolve) => {
+      new PasswordPromptModal(this.app, { ...opts, onSubmit: resolve }).open();
+    });
+  }
+
+  private async ensureSyncKeyUnlocked(): Promise<boolean> {
+    if (this.state.settings.encryptedBackup === false) return true;
+    if (this.syncEngine.hasSyncKey()) return true;
+    const provider = this.syncEngine.getPrimaryProvider();
+    if (!provider || !provider.isConfigured()) {
+      new Notice("Connect GitHub or Google Drive first.");
+      this.openSetupWizard();
+      return false;
+    }
+
+    let remoteExists = false;
+    try {
+      const header = await provider.readVaultHeader();
+      remoteExists = Boolean(header);
+    } catch (err) {
+      new Notice(
+        `Could not reach ${provider.displayName}: ${err instanceof Error ? err.message : String(err)}`,
+        7000,
+      );
+      return false;
+    }
+
+    // Try session main password first if already entered this session
+    if (this.sessionMainPassword && this.state.settings.useSamePasswordForLocks) {
+      try {
+        await this.syncEngine.initializeOrUnlockSyncKey(this.sessionMainPassword);
+        return true;
+      } catch {
+        // fall through to prompt
+      }
+    }
+
+    const pw = await this.askPassword(
+      remoteExists
+        ? {
+            title: "Enter main password",
+            subtitle: "Enter your AstralSync password to decrypt sync metadata and uploads.",
+            confirmMode: false,
+          }
+        : {
+            title: "Create main password",
+            subtitle: "Encrypts all cloud uploads (and default note/folder locks). Save it safely.",
+            confirmMode: true,
+          },
+    );
+    if (!pw) return false;
+    try {
+      await this.syncEngine.initializeOrUnlockSyncKey(pw);
+      if (this.state.settings.useSamePasswordForLocks) {
+        this.sessionMainPassword = pw;
+      }
+      return true;
+    } catch (err) {
+      new Notice(`Password failed: ${err instanceof Error ? err.message : String(err)}`, 7000);
+      return false;
+    }
+  }
+
+  async lockTarget(scopeType: "vault" | "folder" | "note", targetPath: string): Promise<void> {
+    if (this.syncEngine.getStartupMode() === "read-only") {
+      new Notice("Read-only mode disables locking changes.");
+      return;
+    }
+    const label =
+      scopeType === "vault"
+        ? "entire vault"
+        : scopeType === "folder"
+          ? `folder "${targetPath}"`
+          : `file "${targetPath}"`;
+
+    const canUseMain =
+      this.state.settings.useSamePasswordForLocks && this.sessionMainPassword.length > 0;
+
+    let pw: string | null = null;
+    if (this.state.settings.useSamePasswordForLocks) {
+      const choice = await new Promise<{ useMain: boolean; password: string } | null>((resolve) => {
+        new LockPasswordModal(this.app, {
+          title: `Lock ${label}`,
+          subtitle: canUseMain
+            ? "Reuse your main password or set a custom password just for this item."
+            : "Set a password to lock this item on disk.",
+          canUseMain,
+          onSubmit: resolve,
+        }).open();
+      });
+      if (!choice) return;
+      pw = choice.useMain ? this.sessionMainPassword : choice.password;
+    } else {
+      pw = await this.askPassword({
+        title: `Lock ${label}`,
+        subtitle: "Items inside a folder/vault with their own lock keep their separate password.",
+        confirmMode: true,
+      });
+    }
+    if (!pw) return;
+
+    const scope = await this.lockManager.createLockScope({
+      scopeType,
+      targetPath,
+      password: pw,
+      opsLimit: this.state.settings.kdf.opsLimit,
+      memLimit: this.state.settings.kdf.memLimit,
+    });
+
+    this.state.sessionDirtyWriteInProgress = true;
+    await this.savePluginState();
+    const allFiles = await this.storage.listVaultFiles();
+    let encryptedCount = 0;
+    try {
+      for (const filePath of allFiles) {
+        if (shouldIgnoreVaultPath(filePath)) continue;
+        if (!isPathWithinScope(filePath, scope)) continue;
+        const raw = await this.storage.readBytes(filePath);
+        const det = detectLockStateFromBytes(filePath, raw);
+        if (det.lockState === "locked" && det.scopeId !== scope.scopeId) {
+          continue;
+        }
+        if (!this.lockManager.shouldFileInheritScope(filePath, scope.scopeId)) {
+          continue;
+        }
+        await this.storage.backupFile(filePath, "pre-lock");
+        const encrypted = await this.lockManager.encryptFileBytesForScope(
+          filePath,
+          raw,
+          scope.scopeId,
+        );
+        // Safety self-check: verify ciphertext decrypts back identically before overwriting disk!
+        const check = await this.lockManager.decryptFileBytesInMemory(filePath, encrypted);
+        try {
+          if (!bytesEqual(check.plaintext, raw)) {
+            throw new Error(`Encryption self-check failed for "${filePath}". Original file untouched.`);
+          }
+        } finally {
+          zeroBytes(check.plaintext);
+        }
+        await this.storage.writeBytes(filePath, encrypted);
+        encryptedCount++;
+      }
+    } finally {
+      this.state.sessionDirtyWriteInProgress = false;
+    }
+
+    // Immediately lock the scope, close any open tabs inside it, and mask File Explorer!
+    this.lockManager.lockScope(scope.scopeId);
+    this.detachOpenViewsForScope(scope);
+    await this.savePluginState();
+    this.refreshLockedViews();
+    this.updateStatusBar(this.syncEngine.getStatus());
+    new Notice(`Locked ${encryptedCount} file(s) under ${label}.`);
+  }
+
+  async promptUnlockFile(logicalPath: string): Promise<boolean> {
+    const raw = await this.storage.readBytes(logicalPath);
+    const det = detectLockStateFromBytes(logicalPath, raw);
+    if (det.lockState !== "locked" || !det.scopeId) return true;
+    const pw = await this.askPassword({
+      title: "Unlock locked note",
+      subtitle: "Decrypts in memory inside Obsidian. Closing the app locks everything again.",
+      delayHintMs: this.lockManager.getWrongPasswordDelayMs(det.scopeId),
+    });
+    if (!pw) return false;
+    try {
+      await this.lockManager.unlockEnvelopeWithPassword(logicalPath, raw, pw);
+      if (this.state.settings.useSamePasswordForLocks && !this.sessionMainPassword) {
+        this.sessionMainPassword = pw;
+      }
+      await this.markSessionLockState(true);
+      this.updateStatusBar(this.syncEngine.getStatus());
+      this.explorerMask.update();
+      return true;
+    } catch (err) {
+      new Notice(`Unlock failed: ${err instanceof Error ? err.message : String(err)}`);
+      return false;
+    }
+  }
+
+  async pullAndShowDifferences(): Promise<void> {
+    if (this.syncEngine.getStartupMode() === "read-only") {
+      new Notice("Read-only mode disables network calls.");
+      return;
+    }
+    if (!(await this.ensureSyncKeyUnlocked())) return;
+    this.setProgress(true, 5, "Starting pull...");
+    try {
+      const result = await this.syncEngine.checkRemote((pct, step) => {
+        this.setProgress(true, pct, step);
+      });
+      this.setProgress(false, 100, result.hasDifferences ? "Differences found" : "Up to date");
+      if (!result.hasDifferences) {
+        new Notice(result.revisionCheck.message || "Up to date.");
+        return;
+      }
+      if (!result.remoteManifest) return;
+      this.openDiffModal(result.revisionCheck.message, result.diffRows, result.remoteManifest);
+    } catch (err) {
+      this.setProgress(false, 0, "");
+      new Notice(`Pull failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  private openDiffModal(
+    headingMessage: string,
+    rows: DiffRow[],
+    remoteManifest: SyncManifest,
+    refSha?: string,
+  ): void {
+    new DiffTableModal(this.app, {
+      headingMessage,
+      rows,
+      remoteManifest,
+      isScopeUnlocked: (scopeId) => this.lockManager.isScopeUnlocked(scopeId),
+      onUnlockForRow: async (row) => {
+        if (!row.lockScopeId) return false;
+        const pw = await this.askPassword({
+          title: `Unlock ${row.itemName}`,
+          subtitle: "Unlock in memory to inspect differences or merge.",
+          delayHintMs: this.lockManager.getWrongPasswordDelayMs(row.lockScopeId),
+        });
+        if (!pw) return false;
+        try {
+          await this.lockManager.unlockScope(row.lockScopeId, pw);
+          await this.markSessionLockState(true);
+          this.explorerMask.update();
+          return true;
+        } catch (err) {
+          new Notice(`Unlock failed: ${err instanceof Error ? err.message : String(err)}`);
+          return false;
+        }
+      },
+      onViewDiff: async (row) => {
+        try {
+          const localBytes = (await this.storage.exists(row.logicalPath))
+            ? await this.storage.readBytes(row.logicalPath)
+            : new Uint8Array(0);
+          const localDec = await this.lockManager.decryptFileBytesInMemory(
+            row.logicalPath,
+            localBytes,
+          );
+          let remoteText = "(deleted remotely)";
+          if (row.remoteEntry) {
+            const provider = this.syncEngine.getPrimaryProvider();
+            if (!provider) return;
+            const encBlob = await provider.downloadBlob(row.remoteEntry.remoteObjectId, refSha);
+            const rawRemote = await this.syncEngine.decryptRemoteBlob(encBlob);
+            const remDec = await this.lockManager.decryptFileBytesInMemory(
+              row.logicalPath,
+              rawRemote,
+            );
+            remoteText = utf8Decode(remDec.plaintext);
+            if (remDec.lockState === "locked") zeroBytes(remDec.plaintext);
+          }
+          const localText = utf8Decode(localDec.plaintext);
+          if (localDec.lockState === "locked") zeroBytes(localDec.plaintext);
+          new DiffPreviewModal(this.app, row.logicalPath, localText, remoteText).open();
+        } catch (err) {
+          new Notice(`Could not view diff: ${err instanceof Error ? err.message : String(err)}`);
+        }
+      },
+      onAction: async (row, action: Exclude<DiffAction, "view-diff">) => {
+        let confirmedDestructive = false;
+        if (action === "use-remote" && row.requiresConfirmation) {
+          confirmedDestructive = await new Promise<boolean>((resolve) => {
+            new ConfirmDestructiveModal(this.app, {
+              title: `Confirm ${row.confirmationReason}`,
+              message: `Applying remote change will modify/delete "${row.logicalPath}".`,
+              onConfirm: resolve,
+            }).open();
+          });
+          if (!confirmedDestructive) return;
+        }
+        const res = await this.syncEngine.resolveDiffRow({
+          row,
+          action,
+          remoteManifest,
+          confirmedDestructive,
+          refSha,
+        });
+        new Notice(res.message, 6000);
+      },
+      onPushAfterReview: async () => {
+        this.setProgress(true, 5, "Pushing...");
+        try {
+          const res = await this.syncEngine.pushLocal({
+            manual: true,
+            afterDiffReview: true,
+            onProgress: (pct, step) => this.setProgress(true, pct, step),
+          });
+          this.setProgress(false, res.pushed ? 100 : 0, res.pushed ? "Push complete" : "");
+          new Notice(
+            res.pushed
+              ? `Pushed ${res.uploadedBlobCount} file(s).`
+              : res.reason ?? "Push skipped.",
+          );
+        } catch (err) {
+          this.setProgress(false, 0, "");
+          new Notice(`Push failed: ${err instanceof Error ? err.message : String(err)}`);
+        }
+      },
+    }).open();
+  }
+
+  async syncNowManual(): Promise<void> {
+    if (this.syncEngine.getStartupMode() === "read-only") {
+      new Notice("Read-only mode disables sync.");
+      return;
+    }
+    if (!(await this.ensureSyncKeyUnlocked())) return;
+    const isGitHub = this.state.settings.primaryProvider === "github";
+    const verb = isGitHub ? "Push" : "Sync";
+    this.setProgress(true, 5, `Starting ${verb.toLowerCase()}...`);
+    try {
+      const check = await this.syncEngine.checkRemote((pct, step) => {
+        this.setProgress(true, Math.round(pct * 0.4), step);
+      });
+      if (check.hasDifferences && check.remoteManifest) {
+        this.setProgress(false, 0, "");
+        this.openDiffModal(check.revisionCheck.message, check.diffRows, check.remoteManifest);
+        return;
+      }
+      const res = await this.syncEngine.pushLocal({
+        manual: true,
+        onProgress: (pct, step) => this.setProgress(true, 40 + Math.round(pct * 0.6), step),
+      });
+      this.setProgress(
+        false,
+        res.pushed ? 100 : 0,
+        res.pushed ? `${verb} complete (${res.uploadedBlobCount} uploaded)` : res.reason ?? "",
+      );
+      new Notice(
+        res.pushed
+          ? `${verb} complete: ${res.uploadedBlobCount} file(s) uploaded.`
+          : res.reason ?? `${verb} skipped.`,
+      );
+    } catch (err) {
+      this.setProgress(false, 0, "");
+      new Notice(`${verb} failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  async trimGitHubHistory(): Promise<void> {
+    if (this.syncEngine.getStartupMode() === "read-only") {
+      new Notice("Read-only mode disables network calls.");
+      return;
+    }
+    const gh = this.state.settings.github;
+    if (gh.keepLastNCommits <= 0) {
+      new Notice("Commit history limit is 0 (keep all). Set a positive number to trim.");
+      return;
+    }
+    const provider = this.makeProvider("github");
+    if (!provider || !provider.trimHistory) return;
+    const confirmed = await new Promise<boolean>((resolve) => {
+      new ConfirmDestructiveModal(this.app, {
+        title: "Trim commit history",
+        message: `Keep only the latest ${gh.keepLastNCommits} commit(s) in ${gh.repo}? Older commits are dropped from the branch.`,
+        onConfirm: resolve,
+      }).open();
+    });
+    if (!confirmed) return;
+    try {
+      const res = await provider.trimHistory(gh.keepLastNCommits);
+      new Notice(res.reason ?? `Kept ${res.keptCommits} commit(s).`);
+    } catch (err) {
+      new Notice(`Trim failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  openPendingModal(): void {
+    const s = this.state.settings;
+    const p = this.state.pending;
+    new PendingListModal(this.app, {
+      status: this.syncEngine.getStatus(),
+      lastSyncedAt: s.lastSyncedAt,
+      lastSyncedBy: s.lastSyncedByDevice,
+      lastError: p.lastError,
+      pendingLocal: p.pendingLocalChanges,
+      queuedConflicts: p.queuedConflicts,
+      lastAutoApplied: p.lastAutoApplied,
+    }).open();
+  }
+
+  async runEncryptedExport(): Promise<void> {
+    const pw = await this.askPassword({
+      title: "Export encrypted backup",
+      subtitle: "Creates one offline-decryptable .asexport file containing your vault.",
+      confirmMode: true,
+    });
+    if (!pw) return;
+    const paths = (await this.storage.listVaultFiles()).filter(
+      (p) => !shouldIgnoreVaultPath(p),
+    );
+    const files = [];
+    for (const p of paths) {
+      const data = await this.storage.readBytes(p);
+      const det = detectLockStateFromBytes(p, data);
+      files.push({
+        logicalPath: normalizeVaultPath(p),
+        lockState: det.lockState,
+        data,
+      });
+    }
+    const archive = await createEncryptedExportArchive(
+      files,
+      pw,
+      this.state.settings.kdf.opsLimit,
+      this.state.settings.kdf.memLimit,
+    );
+    const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+    const exportPath = `.obsidian/plugins/astralsync/exports/astralsync-${stamp}.asexport`;
+    await this.storage.writeBytes(exportPath, archive);
+    new Notice(`Backup saved to ${exportPath} (${files.length} files).`, 7000);
+  }
+}

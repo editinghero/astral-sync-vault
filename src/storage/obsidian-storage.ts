@@ -1,0 +1,86 @@
+import type { App } from "obsidian";
+import { getParentFolder, normalizeVaultPath, toExactArrayBuffer } from "../crypto/encoding";
+import type { VaultStorage } from "../sync/engine";
+
+const PLUGIN_DATA_DIR = ".obsidian/plugins/astralsync";
+
+export class ObsidianVaultStorage implements VaultStorage {
+  private readonly app: App;
+
+  constructor(app: App) {
+    this.app = app;
+  }
+
+  private async ensureParentDirs(fullPath: string): Promise<void> {
+    const parent = getParentFolder(fullPath);
+    if (!parent) return;
+    const segments = parent.split("/").filter(Boolean);
+    let current = "";
+    for (const seg of segments) {
+      current = current ? `${current}/${seg}` : seg;
+      const exists = await this.app.vault.adapter.exists(current);
+      if (!exists) {
+        await this.app.vault.adapter.mkdir(current);
+      }
+    }
+  }
+
+  async listVaultFiles(): Promise<string[]> {
+    return this.app.vault
+      .getFiles()
+      .map((f) => normalizeVaultPath(f.path))
+      .sort();
+  }
+
+  async exists(logicalPath: string): Promise<boolean> {
+    return this.app.vault.adapter.exists(normalizeVaultPath(logicalPath));
+  }
+
+  async readBytes(logicalPath: string): Promise<Uint8Array> {
+    const norm = normalizeVaultPath(logicalPath);
+    const buf = await this.app.vault.adapter.readBinary(norm);
+    return new Uint8Array(buf);
+  }
+
+  async writeBytes(logicalPath: string, data: Uint8Array): Promise<void> {
+    const norm = normalizeVaultPath(logicalPath);
+    await this.ensureParentDirs(norm);
+    await this.app.vault.adapter.writeBinary(norm, toExactArrayBuffer(data));
+  }
+
+  async deleteFile(logicalPath: string): Promise<void> {
+    const norm = normalizeVaultPath(logicalPath);
+    if (await this.app.vault.adapter.exists(norm)) {
+      await this.app.vault.adapter.remove(norm);
+    }
+  }
+
+  async backupFile(logicalPath: string, tag: string): Promise<string> {
+    const norm = normalizeVaultPath(logicalPath);
+    const raw = await this.readBytes(norm);
+    const safeTag = tag.replace(/[^a-zA-Z0-9_-]/g, "-") || "backup";
+    const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+    const backupPath = `${PLUGIN_DATA_DIR}/backups/${stamp}-${safeTag}/${norm}`;
+    await this.ensureParentDirs(backupPath);
+    await this.app.vault.adapter.writeBinary(backupPath, toExactArrayBuffer(raw));
+    return backupPath;
+  }
+
+  async saveEncryptedBaseSnapshot(
+    objectKey: string,
+    encryptedBytes: Uint8Array,
+  ): Promise<void> {
+    const safeKey = objectKey.replace(/[^a-f0-9]/gi, "");
+    const target = `${PLUGIN_DATA_DIR}/base/${safeKey}.asb`;
+    await this.ensureParentDirs(target);
+    await this.app.vault.adapter.writeBinary(target, toExactArrayBuffer(encryptedBytes));
+  }
+
+  async readEncryptedBaseSnapshot(objectKey: string): Promise<Uint8Array | null> {
+    const safeKey = objectKey.replace(/[^a-f0-9]/gi, "");
+    const target = `${PLUGIN_DATA_DIR}/base/${safeKey}.asb`;
+    if (!(await this.app.vault.adapter.exists(target))) return null;
+    const buf = await this.app.vault.adapter.readBinary(target);
+    return new Uint8Array(buf);
+  }
+}

@@ -1,0 +1,24 @@
+{
+  "warning": "TEST VECTOR ONLY — fixed salts/nonces/DEKs must NEVER be reused in production.",
+  "formatVersion": 1,
+  "vectors": [
+    {
+      "name": "lock-payload-argon2id-64mib-3iter-single-chunk",
+      "password": "correct horse battery staple",
+      "scopeId": "00000000-0000-4000-8000-000000000001",
+      "slotId": "00000000-0000-4000-8000-000000000002",
+      "opsLimit": 3,
+      "memLimit": 67108864,
+      "saltHex": "11111111111111111111111111111111",
+      "wrapNonceHex": "222222222222222222222222222222222222222222222222",
+      "chunkNonceHex": "333333333333333333333333333333333333333333333333",
+      "dekHex": "4444444444444444444444444444444444444444444444444444444444444444",
+      "derivedKekHex": "52788f97e33c4b7303bf44bb477bf48441100c40f106ed6509fd2c02f8f5e298",
+      "plaintextUtf8": "# Test Vector\nHello AstralSync v1! Formula: $E = mc^2$.\nLink: [[Daily Note]].\n",
+      "blake2b256PlaintextHex": "6873f3ad39642f782ce8a45419e6e54a6399abe5c4e3c0bca527d31abe3301ea",
+      "envelopeBase64": "QVNFTkMAAQAAAAHdeyJ2IjoxLCJwdXJwb3NlIjoibG9jay1wYXlsb2FkIiwiYWxnIjoieGNoYWNoYTIwcG9seTEzMDUtaWV0ZiIsInNjb3BlSWQiOiIwMDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMDEiLCJzY29wZVR5cGUiOiJub3RlIiwiY2h1bmtTaXplIjoxMDQ4NTc2LCJjaHVua0NvdW50IjoxLCJrZXlTbG90cyI6W3sic2xvdElkIjoiMDAwMDAwMDAtMDAwMC00MDAwLTgwMDAtMDAwMDAwMDAwMDAyIiwidHlwZSI6InBhc3N3b3JkIiwia2RmIjp7ImFsZyI6ImFyZ29uMmlkMTMiLCJvcHNMaW1pdCI6MywibWVtTGltaXQiOjY3MTA4ODY0LCJzYWx0QjY0IjoiRVJFUkVSRVJFUkVSRVJFUkVSRVJFUT09In0sIndyYXBOb25jZUI2NCI6IklpSWlJaUlpSWlJaUlpSWlJaUlpSWlJaUlpSWlJaUlpIiwid3JhcHBlZERla0I2NCI6IjBZeEVUcVpQZlRBMk1xa3I0U0Z2ZXNXdTJhZHYxcGtMajlwY2hoODNxSFFpaERvQlNPTWhBYldMdDhqUUFDdk4ifV19MzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzAAAAXuE2Zn+b2U5jVJ345uTPAT5KDLzFCWzwhiXwmKpqm9cVw92MHYQ1gk84A1qMcQTvSHnIFSOOTPV6gPmj+p8Eqln1GRnSfTkpQfQgOsfJ3EMEMK+M6mymngCKHm7TGLA=",
+      "envelopeBlake2b256Hex": "cc065c49b75047e736e6c6ccb28655cd94489ed1e47995d839440a86cac86a00",
+      "armoredMarkdown": "<!-- astralsync:locked:v1 -->\n-----BEGIN ASTRALSYNC ENCRYPTED-----\nQVNFTkMAAQAAAAHdeyJ2IjoxLCJwdXJwb3NlIjoibG9jay1wYXlsb2FkIiwiYWxnIjoieGNoYWNo\nYTIwcG9seTEzMDUtaWV0ZiIsInNjb3BlSWQiOiIwMDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAw\nMDAwMDAwMDEiLCJzY29wZVR5cGUiOiJub3RlIiwiY2h1bmtTaXplIjoxMDQ4NTc2LCJjaHVua0Nv\ndW50IjoxLCJrZXlTbG90cyI6W3sic2xvdElkIjoiMDAwMDAwMDAtMDAwMC00MDAwLTgwMDAtMDAw\nMDAwMDAwMDAyIiwidHlwZSI6InBhc3N3b3JkIiwia2RmIjp7ImFsZyI6ImFyZ29uMmlkMTMiLCJv\ncHNMaW1pdCI6MywibWVtTGltaXQiOjY3MTA4ODY0LCJzYWx0QjY0IjoiRVJFUkVSRVJFUkVSRVJF\nUkVSRVJFUT09In0sIndyYXBOb25jZUI2NCI6IklpSWlJaUlpSWlJaUlpSWlJaUlpSWlJaUlpSWlJ\naUlpIiwid3JhcHBlZERla0I2NCI6IjBZeEVUcVpQZlRBMk1xa3I0U0Z2ZXNXdTJhZHYxcGtMajlw\nY2hoODNxSFFpaERvQlNPTWhBYldMdDhqUUFDdk4ifV19MzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMz\nAAAAXuE2Zn+b2U5jVJ345uTPAT5KDLzFCWzwhiXwmKpqm9cVw92MHYQ1gk84A1qMcQTvSHnIFSOO\nTPV6gPmj+p8Eqln1GRnSfTkpQfQgOsfJ3EMEMK+M6mymngCKHm7TGLA=\n-----END ASTRALSYNC ENCRYPTED-----\n<!-- Warning: Encrypted with AstralSync. A forgotten password cannot be recovered. -->\n"
+    }
+  ]
+}

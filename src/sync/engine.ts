@@ -1,0 +1,1075 @@
+import type {
+  AstralSyncSettings,
+  DiffRow,
+  LocalFileSnapshot,
+  PendingSyncState,
+  StartupMode,
+  SyncFileEntry,
+  SyncManifest,
+  SyncStatus,
+  SyncVaultHeader,
+} from "../types";
+import { utf8Decode, utf8Encode } from "../crypto/encoding";
+import {
+  blake2b256Hex,
+  createSyncVaultHeader,
+  decryptEnvelopeWithDek,
+  encryptEnvelope,
+  hasEnvelopeMagic,
+  randomIdHex,
+  unlockSyncVaultHeader,
+  zeroBytes,
+} from "../crypto/envelope";
+import {
+  detectLockStateFromBytes,
+  type LockManager,
+} from "../lock/lock-manager";
+import { threeWayMerge } from "../diff/text-diff";
+import {
+  buildConflictCopyPath,
+  computeDiffRows,
+  evaluateRemoteRevision,
+  type RemoteRevisionCheckResult,
+} from "./manifest";
+import { LeaseConflictError, RateLimitError, type SyncProvider } from "./providers/types";
+
+export interface VaultStorage {
+  listVaultFiles(): Promise<string[]>;
+  readBytes(logicalPath: string): Promise<Uint8Array>;
+  writeBytes(logicalPath: string, data: Uint8Array): Promise<void>;
+  deleteFile(logicalPath: string): Promise<void>;
+  exists(logicalPath: string): Promise<boolean>;
+  backupFile(logicalPath: string, tag: string): Promise<string>;
+  saveEncryptedBaseSnapshot(objectKey: string, encryptedBytes: Uint8Array): Promise<void>;
+  readEncryptedBaseSnapshot(objectKey: string): Promise<Uint8Array | null>;
+}
+
+export interface PullCheckResult {
+  status: SyncStatus;
+  revisionCheck: RemoteRevisionCheckResult;
+  remoteManifest: SyncManifest | null;
+  remoteHeadRefSha: string | null;
+  diffRows: DiffRow[];
+  hasDifferences: boolean;
+}
+
+export interface PushResult {
+  pushed: boolean;
+  revisionId: string | null;
+  uploadedBlobCount: number;
+  secondaryBackedUp: boolean;
+  reason?: string;
+}
+
+export interface ResolveActionOptions {
+  row: DiffRow;
+  action: "keep-local" | "use-remote" | "merge" | "keep-both";
+  remoteManifest: SyncManifest;
+  confirmedDestructive?: boolean;
+  refSha?: string; // optional commit SHA when restoring from an older commit
+}
+
+export interface ResolveActionResult {
+  applied: boolean;
+  backupPath?: string;
+  conflictCopyPath?: string;
+  needsConfirmation?: boolean;
+  confirmationReason?: "deletion" | "large-replacement";
+  needsUnlock?: boolean;
+  hadMergeConflict?: boolean;
+  message: string;
+}
+
+const IGNORED_PREFIXES = [".obsidian/", ".trash/", ".git/"];
+
+export function shouldIgnoreVaultPath(logicalPath: string): boolean {
+  return IGNORED_PREFIXES.some((prefix) => logicalPath.startsWith(prefix));
+}
+
+export class SyncEngine {
+  private readonly storage: VaultStorage;
+  private readonly lockManager: LockManager;
+  private readonly getSettings: () => AstralSyncSettings;
+  private readonly getPending: () => PendingSyncState;
+  private readonly getBaseManifest: () => SyncManifest | null;
+  private readonly setBaseManifest: (m: SyncManifest | null) => void;
+  private readonly persistState: () => Promise<void>;
+  private readonly onStatusChange?: (status: SyncStatus, message?: string) => void;
+  private readonly nowFn: () => number;
+
+  private primaryProvider: SyncProvider | null = null;
+  private secondaryProvider: SyncProvider | null = null;
+  private syncDek: Uint8Array | null = null;
+  private syncVaultHeader: SyncVaultHeader | null = null;
+  private startupMode: StartupMode = "edit";
+  private status: SyncStatus = "local-only";
+  private lastGitHubSyncAttemptMs = 0;
+
+  constructor(opts: {
+    storage: VaultStorage;
+    lockManager: LockManager;
+    getSettings: () => AstralSyncSettings;
+    getPending: () => PendingSyncState;
+    getBaseManifest: () => SyncManifest | null;
+    setBaseManifest: (m: SyncManifest | null) => void;
+    persistState: () => Promise<void>;
+    onStatusChange?: (status: SyncStatus, message?: string) => void;
+    nowFn?: () => number;
+  }) {
+    this.storage = opts.storage;
+    this.lockManager = opts.lockManager;
+    this.getSettings = opts.getSettings;
+    this.getPending = opts.getPending;
+    this.getBaseManifest = opts.getBaseManifest;
+    this.setBaseManifest = opts.setBaseManifest;
+    this.persistState = opts.persistState;
+    this.onStatusChange = opts.onStatusChange;
+    this.nowFn = opts.nowFn ?? (() => Date.now());
+  }
+
+  setProviders(primary: SyncProvider | null, secondary: SyncProvider | null): void {
+    this.primaryProvider = primary;
+    this.secondaryProvider = secondary;
+    this.refreshIdleStatus();
+  }
+
+  getPrimaryProvider(): SyncProvider | null {
+    return this.primaryProvider;
+  }
+
+  getSecondaryProvider(): SyncProvider | null {
+    return this.secondaryProvider;
+  }
+
+  setStartupMode(mode: StartupMode): void {
+    this.startupMode = mode;
+    if (mode === "read-only") {
+      this.setStatus("read-only", "Read-only mode: no network, sync, or edits.");
+    } else {
+      this.refreshIdleStatus();
+    }
+  }
+
+  getStartupMode(): StartupMode {
+    return this.startupMode;
+  }
+
+  getStatus(): SyncStatus {
+    return this.status;
+  }
+
+  private setStatus(status: SyncStatus, message?: string): void {
+    this.status = status;
+    this.onStatusChange?.(status, message);
+  }
+
+  hasSyncKey(): boolean {
+    return this.syncDek !== null;
+  }
+
+  clearSyncKey(): void {
+    if (this.syncDek) {
+      zeroBytes(this.syncDek);
+      this.syncDek = null;
+    }
+  }
+
+  async initializeOrUnlockSyncKey(
+    syncPassword: string,
+    providerOverride?: SyncProvider,
+  ): Promise<void> {
+    this.assertNetworkAllowed();
+    const provider = providerOverride ?? this.primaryProvider;
+    const settings = this.getSettings();
+    let existingHeader: SyncVaultHeader | null = null;
+    if (provider && provider.isConfigured()) {
+      existingHeader = await provider.readVaultHeader();
+    }
+    if (existingHeader) {
+      const dek = await unlockSyncVaultHeader(existingHeader, syncPassword);
+      this.clearSyncKey();
+      this.syncVaultHeader = existingHeader;
+      this.syncDek = dek;
+    } else {
+      const created = await createSyncVaultHeader(
+        syncPassword,
+        settings.kdf.opsLimit,
+        settings.kdf.memLimit,
+      );
+      this.clearSyncKey();
+      this.syncVaultHeader = created.vaultHeader;
+      this.syncDek = created.syncDek;
+    }
+  }
+
+  /** Allows tests or session restores to attach an already-derived sync header & key. */
+  setSyncSession(vaultHeader: SyncVaultHeader, syncDek: Uint8Array): void {
+    this.clearSyncKey();
+    this.syncVaultHeader = vaultHeader;
+    this.syncDek = new Uint8Array(syncDek);
+  }
+
+  getSyncVaultHeader(): SyncVaultHeader | null {
+    return this.syncVaultHeader;
+  }
+
+  private assertNetworkAllowed(): void {
+    if (this.startupMode === "read-only") {
+      throw new Error("Blocked: Read-only mode disables all network and sync operations.");
+    }
+  }
+
+  private assertWriteAllowed(): void {
+    if (this.startupMode === "read-only") {
+      throw new Error("Blocked: Read-only mode disables local edits.");
+    }
+  }
+
+  private refreshIdleStatus(): void {
+    if (this.startupMode === "read-only") {
+      this.setStatus("read-only");
+      return;
+    }
+    if (!this.primaryProvider || !this.primaryProvider.isConfigured()) {
+      this.setStatus("local-only");
+      return;
+    }
+    const pending = this.getPending();
+    if (pending.queuedConflicts.length > 0) {
+      this.setStatus("conflict");
+      return;
+    }
+    if (pending.pendingLocalChanges.length > 0) {
+      this.setStatus("pending");
+      return;
+    }
+    this.setStatus(this.getSettings().lastSyncedRevisionId ? "synced" : "local-only");
+  }
+
+  async scanLocalFiles(): Promise<Record<string, LocalFileSnapshot>> {
+    const all = await this.storage.listVaultFiles();
+    const out: Record<string, LocalFileSnapshot> = {};
+    for (const logicalPath of all) {
+      if (shouldIgnoreVaultPath(logicalPath)) continue;
+      const bytes = await this.storage.readBytes(logicalPath);
+      const hash = await blake2b256Hex(bytes);
+      const det = detectLockStateFromBytes(logicalPath, bytes);
+      out[logicalPath] = {
+        logicalPath,
+        contentHash: hash,
+        plainSize: bytes.length,
+        lockState: det.lockState,
+        ...(det.scopeId ? { lockScopeId: det.scopeId } : {}),
+      };
+    }
+    return out;
+  }
+
+  private isEncryptedSync(): boolean {
+    return this.getSettings().encryptedBackup !== false;
+  }
+
+  private async decryptManifestBytes(bytes: Uint8Array): Promise<SyncManifest> {
+    if (!hasEnvelopeMagic(bytes)) {
+      return JSON.parse(utf8Decode(bytes)) as SyncManifest;
+    }
+    if (!this.syncDek) {
+      throw new Error("Master password required to decrypt the remote file list.");
+    }
+    const { plaintext } = await decryptEnvelopeWithDek(
+      bytes,
+      this.syncDek,
+      "sync-manifest",
+    );
+    try {
+      return JSON.parse(utf8Decode(plaintext)) as SyncManifest;
+    } finally {
+      zeroBytes(plaintext);
+    }
+  }
+
+  private async encryptManifestBytes(manifest: SyncManifest): Promise<Uint8Array> {
+    if (!this.isEncryptedSync()) {
+      return utf8Encode(JSON.stringify(manifest));
+    }
+    if (!this.syncDek || !this.syncVaultHeader) {
+      throw new Error("Sync key is not initialized.");
+    }
+    const pt = utf8Encode(JSON.stringify(manifest));
+    try {
+      return await encryptEnvelope({
+        purpose: "sync-manifest",
+        scopeId: this.syncVaultHeader.scopeId,
+        scopeType: "sync",
+        dek: this.syncDek,
+        plaintext: pt,
+      });
+    } finally {
+      zeroBytes(pt);
+    }
+  }
+
+  private async encryptBlobBytes(rawLocalBytes: Uint8Array): Promise<Uint8Array> {
+    if (!this.isEncryptedSync()) {
+      // Unencrypted backup mode: upload raw bytes (explicitly LOCKED notes remain ASENC ciphertext on disk).
+      return rawLocalBytes;
+    }
+    if (!this.syncDek || !this.syncVaultHeader) {
+      throw new Error("Sync key is not initialized.");
+    }
+    // Raw local bytes may already be a `lock-payload` envelope; wrapping it
+    // directly gives locked items a second authenticated encryption layer
+    // without requiring item unlocking!
+    return encryptEnvelope({
+      purpose: "sync-blob",
+      scopeId: this.syncVaultHeader.scopeId,
+      scopeType: "sync",
+      dek: this.syncDek,
+      plaintext: rawLocalBytes,
+    });
+  }
+
+  async decryptRemoteBlob(remoteBytes: Uint8Array): Promise<Uint8Array> {
+    return this.decryptBlobBytes(remoteBytes);
+  }
+
+  private async decryptBlobBytes(remoteBytes: Uint8Array): Promise<Uint8Array> {
+    if (!this.isEncryptedSync() && !hasEnvelopeMagic(remoteBytes)) {
+      return remoteBytes;
+    }
+    if (hasEnvelopeMagic(remoteBytes) && !this.isEncryptedSync()) {
+      // Check if it's a lock-payload (not a sync-blob) -> leave encrypted as-is!
+      return remoteBytes;
+    }
+    if (!this.syncDek) {
+      throw new Error("Sync key is locked. Enter your sync password first.");
+    }
+    const { plaintext } = await decryptEnvelopeWithDek(
+      remoteBytes,
+      this.syncDek,
+      "sync-blob",
+    );
+    return plaintext;
+  }
+
+  private async readRemoteManifest(
+    provider: SyncProvider,
+  ): Promise<{ headRefSha: string | null; manifest: SyncManifest | null }> {
+    const head = await provider.getRemoteHead();
+    if (!head.exists) {
+      return { headRefSha: null, manifest: null };
+    }
+    const manifestBytes = await provider.readLatestManifest();
+    if (!manifestBytes) {
+      return { headRefSha: head.headRefSha, manifest: null };
+    }
+    const manifest = await this.decryptManifestBytes(manifestBytes);
+    if (manifest.keyring) {
+      this.lockManager.mergeRemoteKeyring(manifest.keyring);
+    }
+    return { headRefSha: head.headRefSha, manifest };
+  }
+
+  async checkRemoteAtRef(
+    refSha: string,
+    onProgress?: (pct: number, step: string) => void,
+  ): Promise<PullCheckResult> {
+    this.assertNetworkAllowed();
+    const provider = this.primaryProvider;
+    if (!provider || !provider.isConfigured()) {
+      throw new Error("No primary sync provider configured.");
+    }
+    if (!provider.readManifestAtRef) {
+      throw new Error(`${provider.displayName} does not support pulling a specific commit.`);
+    }
+    onProgress?.(20, `Loading commit ${refSha.slice(0, 7)}...`);
+    const manifestBytes = await provider.readManifestAtRef(refSha);
+    if (!manifestBytes) {
+      throw new Error(`No AstralSync manifest found at commit ${refSha.slice(0, 7)}.`);
+    }
+    const remoteManifest = await this.decryptManifestBytes(manifestBytes);
+    if (remoteManifest.keyring) {
+      this.lockManager.mergeRemoteKeyring(remoteManifest.keyring);
+    }
+    onProgress?.(65, "Scanning local files...");
+    const localFiles = await this.scanLocalFiles();
+    const settings = this.getSettings();
+    const diffRows = computeDiffRows({
+      baseManifest: null,
+      localFiles,
+      remoteManifest,
+      localDeviceId: settings.device.deviceId,
+      localDeviceName: settings.device.deviceName,
+    });
+    onProgress?.(100, `Commit ${refSha.slice(0, 7)}: ${diffRows.length} difference(s)`);
+    return {
+      status: diffRows.length > 0 ? "pending" : "synced",
+      revisionCheck: {
+        kind: "other-device-or-unknown",
+        message: `Recovering from commit ${refSha.slice(0, 7)} (${remoteManifest.syncedAt})`,
+        syncedBy: remoteManifest.deviceName,
+        syncedAt: remoteManifest.syncedAt,
+      },
+      remoteManifest,
+      remoteHeadRefSha: refSha,
+      diffRows,
+      hasDifferences: diffRows.length > 0,
+    };
+  }
+
+  /**
+   * Pull check: inspects remote revision/device, computes difference rows,
+   * never modifies local files silently!
+   */
+  async checkRemote(
+    onProgress?: (pct: number, step: string) => void,
+  ): Promise<PullCheckResult> {
+    this.assertNetworkAllowed();
+    const provider = this.primaryProvider;
+    if (!provider || !provider.isConfigured()) {
+      this.setStatus("local-only", "No primary sync provider configured.");
+      return {
+        status: "local-only",
+        revisionCheck: { kind: "initial", message: "Local-only mode." },
+        remoteManifest: null,
+        remoteHeadRefSha: null,
+        diffRows: [],
+        hasDifferences: false,
+      };
+    }
+
+    const settings = this.getSettings();
+    const pending = this.getPending();
+    onProgress?.(10, `Checking ${provider.displayName}...`);
+    this.setStatus("syncing", `Checking ${provider.displayName}...`);
+
+    try {
+      onProgress?.(35, "Reading remote file list...");
+      const { headRefSha, manifest: remoteManifest } = await this.readRemoteManifest(provider);
+      onProgress?.(65, "Scanning local files...");
+      const localFiles = await this.scanLocalFiles();
+      onProgress?.(85, "Comparing changes...");
+      const revisionCheck = evaluateRemoteRevision(remoteManifest, settings);
+
+      let diffRows: DiffRow[];
+      if (revisionCheck.kind === "same-device-match") {
+        // Show NO remote difference; unsynced local edits still show as pending!
+        const localOnlyRows = computeDiffRows({
+          baseManifest: this.getBaseManifest(),
+          localFiles,
+          remoteManifest,
+          localDeviceId: settings.device.deviceId,
+          localDeviceName: settings.device.deviceName,
+        });
+        pending.pendingLocalChanges = localOnlyRows;
+        diffRows = [];
+      } else {
+        diffRows = computeDiffRows({
+          baseManifest: this.getBaseManifest(),
+          localFiles,
+          remoteManifest,
+          localDeviceId: settings.device.deviceId,
+          localDeviceName: settings.device.deviceName,
+        });
+        pending.pendingLocalChanges = diffRows.filter(
+          (r) => r.remoteStatus === "unchanged" || r.remoteStatus === "absent",
+        );
+      }
+
+      pending.lastError = null;
+      pending.lastAttemptAt = new Date(this.nowFn()).toISOString();
+      await this.persistState();
+
+      const hasConflicts = diffRows.some((r) => r.changeType === "conflict");
+      const finalStatus: SyncStatus = hasConflicts
+        ? "conflict"
+        : diffRows.length > 0 || pending.pendingLocalChanges.length > 0
+          ? "pending"
+          : "synced";
+      this.setStatus(finalStatus, revisionCheck.message);
+      onProgress?.(100, diffRows.length > 0 ? `${diffRows.length} difference(s) found` : "Up to date");
+
+      return {
+        status: finalStatus,
+        revisionCheck,
+        remoteManifest,
+        remoteHeadRefSha: headRefSha,
+        diffRows,
+        hasDifferences: diffRows.length > 0,
+      };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      pending.lastError = msg;
+      if (err instanceof RateLimitError) {
+        pending.rateLimitedUntil = err.retryAtMs;
+      }
+      await this.persistState();
+      this.setStatus("error", msg);
+      throw err;
+    }
+  }
+
+  /**
+   * Automatic Google Drive sync step (when primary & in Edit mode & unpaused):
+   * applies ONLY non-conflicting, non-destructive remote additions/edits,
+   * backs up before applying, records them, and queues conflicts for review.
+   */
+  async runAutoDrivePullStep(): Promise<{
+    autoApplied: string[];
+    queuedConflicts: DiffRow[];
+  }> {
+    this.assertNetworkAllowed();
+    const settings = this.getSettings();
+    const pending = this.getPending();
+    if (settings.paused || this.startupMode !== "edit") {
+      return { autoApplied: [], queuedConflicts: pending.queuedConflicts };
+    }
+    const provider = this.primaryProvider;
+    if (!provider || (provider.id !== "gdrive" && provider.id !== "memory")) {
+      return { autoApplied: [], queuedConflicts: pending.queuedConflicts };
+    }
+
+    const check = await this.checkRemote();
+    const autoApplied: string[] = [];
+    const queued: DiffRow[] = [];
+
+    if (!check.remoteManifest) {
+      return { autoApplied, queuedConflicts: queued };
+    }
+
+    const baseManifest = this.getBaseManifest();
+    const nextBaseFiles: Record<string, SyncFileEntry> = {
+      ...(baseManifest?.files ?? {}),
+    };
+
+    for (const row of check.diffRows) {
+      const isSafeRemoteChange =
+        (row.changeType === "added" || row.changeType === "edited") &&
+        (row.localStatus === "absent" || row.localStatus === "unchanged") &&
+        row.remoteEntry &&
+        !row.requiresConfirmation;
+
+      if (!isSafeRemoteChange || !row.remoteEntry) {
+        queued.push(row);
+        continue;
+      }
+
+      const remoteRawBlob = await provider.downloadBlob(row.remoteEntry.remoteObjectId);
+      const localBytes = await this.decryptBlobBytes(remoteRawBlob);
+      let backupPath = "";
+      if (await this.storage.exists(row.logicalPath)) {
+        backupPath = await this.storage.backupFile(row.logicalPath, "auto-drive");
+      }
+      await this.storage.writeBytes(row.logicalPath, localBytes);
+      // Save encrypted base snapshot for future 3-way merges
+      await this.storage.saveEncryptedBaseSnapshot(row.remoteEntry.contentHash, remoteRawBlob);
+      nextBaseFiles[row.logicalPath] = row.remoteEntry;
+      autoApplied.push(row.logicalPath);
+      pending.lastAutoApplied.unshift({
+        logicalPath: row.logicalPath,
+        changeType: row.changeType,
+        appliedAt: new Date(this.nowFn()).toISOString(),
+        backupPath,
+      });
+    }
+
+    pending.lastAutoApplied = pending.lastAutoApplied.slice(0, 100);
+    pending.queuedConflicts = queued;
+
+    if (autoApplied.length > 0) {
+      this.setBaseManifest({
+        ...check.remoteManifest,
+        files: nextBaseFiles,
+      });
+    }
+    await this.persistState();
+    this.setStatus(queued.length > 0 ? "conflict" : "synced");
+    return { autoApplied, queuedConflicts: queued };
+  }
+
+  async resolveDiffRow(opts: ResolveActionOptions): Promise<ResolveActionResult> {
+    this.assertWriteAllowed();
+    const { row, action, remoteManifest } = opts;
+    const settings = this.getSettings();
+    const baseManifest = this.getBaseManifest();
+    const nextBaseFiles: Record<string, SyncFileEntry> = {
+      ...(baseManifest?.files ?? {}),
+    };
+
+    if (action === "keep-local") {
+      return {
+        applied: true,
+        message: `Kept local version of "${row.logicalPath}". Push to share it.`,
+      };
+    }
+
+    if (action === "use-remote") {
+      if (row.requiresConfirmation && !opts.confirmedDestructive) {
+        return {
+          applied: false,
+          needsConfirmation: true,
+          confirmationReason: row.confirmationReason,
+          message: `Confirmation required for ${row.confirmationReason} on "${row.logicalPath}".`,
+        };
+      }
+      let backupPath = "";
+      if (await this.storage.exists(row.logicalPath)) {
+        backupPath = await this.storage.backupFile(row.logicalPath, "use-remote");
+      }
+      if (!row.remoteEntry) {
+        if (await this.storage.exists(row.logicalPath)) {
+          await this.storage.deleteFile(row.logicalPath);
+        }
+        delete nextBaseFiles[row.logicalPath];
+      } else {
+        const provider = this.primaryProvider;
+        if (!provider) throw new Error("No primary provider configured.");
+        const encryptedBlob = await provider.downloadBlob(row.remoteEntry.remoteObjectId, opts.refSha);
+        const bytes = await this.decryptBlobBytes(encryptedBlob);
+        await this.storage.writeBytes(row.logicalPath, bytes);
+        await this.storage.saveEncryptedBaseSnapshot(row.remoteEntry.contentHash, encryptedBlob);
+        if (row.previousPath && row.previousPath !== row.logicalPath) {
+          if (await this.storage.exists(row.previousPath)) {
+            await this.storage.backupFile(row.previousPath, "rename-move");
+            await this.storage.deleteFile(row.previousPath);
+          }
+          delete nextBaseFiles[row.previousPath];
+        }
+        nextBaseFiles[row.logicalPath] = row.remoteEntry;
+      }
+      this.setBaseManifest({
+        ...(baseManifest ?? remoteManifest),
+        files: nextBaseFiles,
+      });
+      await this.persistState();
+      return {
+        applied: true,
+        backupPath,
+        message: `Applied remote version of "${row.logicalPath}".`,
+      };
+    }
+
+    if (action === "keep-both") {
+      if (!row.remoteEntry) {
+        return { applied: true, message: "Remote deleted the file; kept local copy." };
+      }
+      const provider = this.primaryProvider;
+      if (!provider) throw new Error("No primary provider configured.");
+      const encryptedBlob = await provider.downloadBlob(row.remoteEntry.remoteObjectId, opts.refSha);
+      const bytes = await this.decryptBlobBytes(encryptedBlob);
+      const copyPath = buildConflictCopyPath(
+        row.logicalPath,
+        remoteManifest.deviceName,
+        remoteManifest.revisionId,
+      );
+      await this.storage.writeBytes(copyPath, bytes);
+      return {
+        applied: true,
+        conflictCopyPath: copyPath,
+        message: `Kept both copies: saved remote version to "${copyPath}".`,
+      };
+    }
+
+    // 3-way merge
+    if (!row.remoteEntry) {
+      return {
+        applied: false,
+        message: "Cannot text-merge against a deleted remote file. Choose Keep Local or Use Remote.",
+      };
+    }
+    const provider = this.primaryProvider;
+    if (!provider) throw new Error("No primary provider configured.");
+    const remoteEncryptedBlob = await provider.downloadBlob(row.remoteEntry.remoteObjectId, opts.refSha);
+    const remoteDiskBytes = await this.decryptBlobBytes(remoteEncryptedBlob);
+    const localDiskBytes = await this.storage.readBytes(row.logicalPath);
+
+    const localDet = detectLockStateFromBytes(row.logicalPath, localDiskBytes);
+    const remoteDet = detectLockStateFromBytes(row.logicalPath, remoteDiskBytes);
+
+    if (localDet.lockState === "locked" || remoteDet.lockState === "locked") {
+      if (
+        (localDet.scopeId && !this.lockManager.isScopeUnlocked(localDet.scopeId)) ||
+        (remoteDet.scopeId && !this.lockManager.isScopeUnlocked(remoteDet.scopeId))
+      ) {
+        return {
+          applied: false,
+          needsUnlock: true,
+          message:
+            "Locked conflict: unlock first to merge in memory. Both versions left untouched.",
+        };
+      }
+    }
+
+    const backupPath = await this.storage.backupFile(row.logicalPath, "merge");
+
+    let localPlainBytes: Uint8Array;
+    let remotePlainBytes: Uint8Array;
+    let basePlainBytes: Uint8Array = new Uint8Array(0);
+    try {
+      const localDec = await this.lockManager.decryptFileBytesInMemory(
+        row.logicalPath,
+        localDiskBytes,
+      );
+      const remoteDec = await this.lockManager.decryptFileBytesInMemory(
+        row.logicalPath,
+        remoteDiskBytes,
+      );
+      localPlainBytes = localDec.plaintext;
+      remotePlainBytes = remoteDec.plaintext;
+
+      if (row.baseEntry) {
+        const encBase = await this.storage.readEncryptedBaseSnapshot(row.baseEntry.contentHash);
+        if (encBase) {
+          const baseDisk = await this.decryptBlobBytes(encBase);
+          const baseDec = await this.lockManager.decryptFileBytesInMemory(
+            row.logicalPath,
+            baseDisk,
+          );
+          basePlainBytes = baseDec.plaintext;
+        }
+      }
+
+      const mergeResult = threeWayMerge(
+        utf8Decode(basePlainBytes),
+        utf8Decode(localPlainBytes),
+        utf8Decode(remotePlainBytes),
+        {
+          localLabel: settings.device.deviceName,
+          remoteLabel: remoteManifest.deviceName,
+        },
+      );
+
+      if (mergeResult.hasConflict) {
+        // Section 7: If edits overlap or merging fails, keep both copies!
+        const copyPath = buildConflictCopyPath(
+          row.logicalPath,
+          remoteManifest.deviceName,
+          remoteManifest.revisionId,
+        );
+        await this.storage.writeBytes(copyPath, remoteDiskBytes);
+        return {
+          applied: false,
+          backupPath,
+          conflictCopyPath: copyPath,
+          hadMergeConflict: true,
+          message: `Overlapping edits (${mergeResult.conflictCount} conflict region(s)). Kept both copies safely: "${copyPath}".`,
+        };
+      }
+
+      const mergedPlainBytes = utf8Encode(mergeResult.mergedText);
+      try {
+        const outBytes =
+          localDet.lockState === "locked" && localDet.scopeId
+            ? await this.lockManager.encryptFileBytesForScope(
+                row.logicalPath,
+                mergedPlainBytes,
+                localDet.scopeId,
+              )
+            : mergedPlainBytes;
+        await this.storage.writeBytes(row.logicalPath, outBytes);
+      } finally {
+        zeroBytes(mergedPlainBytes);
+      }
+
+      return {
+        applied: true,
+        backupPath,
+        hadMergeConflict: false,
+        message: `Cleanly merged "${row.logicalPath}"${localDet.lockState === "locked" ? " in memory and re-encrypted" : ""}.`,
+      };
+    } catch (err) {
+      // Never lose either copy if decoding/merging fails (e.g., binary file).
+      const copyPath = buildConflictCopyPath(
+        row.logicalPath,
+        remoteManifest.deviceName,
+        remoteManifest.revisionId,
+      );
+      await this.storage.writeBytes(copyPath, remoteDiskBytes);
+      return {
+        applied: false,
+        backupPath,
+        conflictCopyPath: copyPath,
+        hadMergeConflict: true,
+        message: `Merge failed (${err instanceof Error ? err.message : String(err)}). Kept both copies safely: "${copyPath}".`,
+      };
+    } finally {
+      if (localDet.lockState === "locked") zeroBytes(localPlainBytes!);
+      if (remoteDet.lockState === "locked") zeroBytes(remotePlainBytes!);
+      if (row.baseEntry) zeroBytes(basePlainBytes);
+    }
+  }
+
+  /**
+   * Commits current local vault snapshot to primary provider (two-way) and
+   * optionally mirrors a one-way encrypted backup to secondary provider.
+   * Respects GitHub 30-second cooldown and never unlocks locked files!
+   */
+  async pushLocal(opts?: {
+    manual?: boolean;
+    ignoreCooldown?: boolean;
+    skipBackupToSecondary?: boolean;
+    /** Set true ONLY after user reviewed remote differences in the diff table. */
+    afterDiffReview?: boolean;
+    onProgress?: (pct: number, step: string) => void;
+  }): Promise<PushResult> {
+    this.assertNetworkAllowed();
+    const settings = this.getSettings();
+    const pending = this.getPending();
+    if (settings.paused && !opts?.manual) {
+      return {
+        pushed: false,
+        revisionId: null,
+        uploadedBlobCount: 0,
+        secondaryBackedUp: false,
+        reason: "Sync is paused.",
+      };
+    }
+    const provider = this.primaryProvider;
+    if (!provider || !provider.isConfigured()) {
+      this.setStatus("local-only");
+      return {
+        pushed: false,
+        revisionId: null,
+        uploadedBlobCount: 0,
+        secondaryBackedUp: false,
+        reason: "No primary provider configured.",
+      };
+    }
+    if (this.isEncryptedSync() && (!this.syncDek || !this.syncVaultHeader)) {
+      throw new Error("Sync key is locked. Enter your master password first.");
+    }
+
+    // Enforce GitHub 30-second cooldown
+    if (provider.id === "github" && !opts?.ignoreCooldown) {
+      const cooldownMs = Math.max(30, settings.github.cooldownSeconds || 30) * 1000;
+      const elapsed = this.nowFn() - this.lastGitHubSyncAttemptMs;
+      if (this.lastGitHubSyncAttemptMs > 0 && elapsed < cooldownMs) {
+        const waitSec = Math.ceil((cooldownMs - elapsed) / 1000);
+        return {
+          pushed: false,
+          revisionId: null,
+          uploadedBlobCount: 0,
+          secondaryBackedUp: false,
+          reason: `GitHub cooldown active: wait ${waitSec}s before syncing again.`,
+        };
+      }
+      this.lastGitHubSyncAttemptMs = this.nowFn();
+    }
+
+    const onProgress = opts?.onProgress;
+    onProgress?.(10, `Checking ${provider.displayName}...`);
+    this.setStatus("syncing", `${provider.id === "github" ? "Pushing" : "Syncing"} to ${provider.displayName}...`);
+    try {
+      const head = await provider.getRemoteHead();
+      onProgress?.(20, "Scanning local files...");
+      const baseManifest = this.getBaseManifest();
+      const localFiles = await this.scanLocalFiles();
+
+      const existingHeader = head.exists ? await provider.readVaultHeader() : null;
+      // Never silently overwrite changes made by another device since our last sync/pull!
+      if (head.exists && !opts?.afterDiffReview) {
+        onProgress?.(28, "Checking remote revision...");
+        const remoteManifestBytes = await provider.readLatestManifest();
+        if (remoteManifestBytes) {
+          const remoteManifest = await this.decryptManifestBytes(remoteManifestBytes);
+          const check = evaluateRemoteRevision(remoteManifest, settings);
+          if (check.kind === "other-device-or-unknown") {
+            throw new LeaseConflictError(
+              `Remote has unreviewed changes (${check.message}). Run Pull and review differences before pushing.`,
+            );
+          }
+        }
+      }
+      const newBlobs: Record<string, Uint8Array> = {};
+      const retainedObjectIds = new Set<string>();
+      const manifestFiles: Record<string, SyncFileEntry> = {};
+
+      const entries = Object.entries(localFiles);
+      const total = Math.max(1, entries.length);
+      let processed = 0;
+
+      for (const [logicalPath, snap] of entries) {
+        processed++;
+        const pct = 30 + Math.round((processed / total) * 40);
+        const baseEntry = baseManifest?.files[logicalPath];
+        if (
+          baseEntry &&
+          baseEntry.contentHash === snap.contentHash &&
+          baseEntry.plainSize === snap.plainSize &&
+          baseEntry.lockState === snap.lockState &&
+          baseEntry.lockScopeId === snap.lockScopeId
+        ) {
+          // Reuse unchanged encrypted remote object
+          manifestFiles[logicalPath] = baseEntry;
+          retainedObjectIds.add(baseEntry.remoteObjectId);
+          onProgress?.(pct, `Unchanged ${processed}/${entries.length}`);
+          continue;
+        }
+        onProgress?.(pct, `Encrypting ${processed}/${entries.length}`);
+        const rawBytes = await this.storage.readBytes(logicalPath);
+        const encBlob = await this.encryptBlobBytes(rawBytes);
+        // Opaque random remote object ID (zero filename/structure leakage!)
+        const remoteObjectId = `obj/${await randomIdHex(16)}.asb`;
+        newBlobs[remoteObjectId] = encBlob;
+        retainedObjectIds.add(remoteObjectId);
+        await this.storage.saveEncryptedBaseSnapshot(snap.contentHash, encBlob);
+        manifestFiles[logicalPath] = {
+          logicalPath,
+          remoteObjectId,
+          contentHash: snap.contentHash,
+          plainSize: snap.plainSize,
+          lockState: snap.lockState,
+          ...(snap.lockScopeId ? { lockScopeId: snap.lockScopeId } : {}),
+        };
+      }
+
+      onProgress?.(78, "Encrypting file index...");
+      const revisionId = await randomIdHex(16);
+      const manifest: SyncManifest = {
+        v: 1,
+        revisionId,
+        parentRevisionId: baseManifest?.revisionId ?? null,
+        deviceId: settings.device.deviceId,
+        deviceName: settings.device.deviceName,
+        syncedAt: new Date(this.nowFn()).toISOString(),
+        files: manifestFiles,
+        keyring: this.lockManager.getScopes(),
+      };
+      const manifestBytes = await this.encryptManifestBytes(manifest);
+
+      onProgress?.(86, `Uploading ${Object.keys(newBlobs).length} file(s)...`);
+      const commit = await provider.commitRevision({
+        expectedHeadRefSha: head.headRefSha,
+        revisionId,
+        vaultHeader:
+          this.isEncryptedSync() && !existingHeader && this.syncVaultHeader
+            ? this.syncVaultHeader
+            : undefined,
+        manifestBytes,
+        newBlobs,
+        retainedObjectIds,
+      });
+
+      this.setBaseManifest(manifest);
+      settings.lastSyncedRevisionId = revisionId;
+      settings.lastPushedRevisionId = revisionId;
+      settings.lastSyncedAt = manifest.syncedAt;
+      settings.lastSyncedByDevice = settings.device.deviceName;
+      settings.lastSyncedByDeviceId = settings.device.deviceId;
+      settings.lastRemoteHeadRefSha = commit.newHeadRefSha;
+      pending.pendingLocalChanges = [];
+      pending.lastError = null;
+      pending.lastAttemptAt = manifest.syncedAt;
+      await this.persistState();
+
+      let secondaryBackedUp = false;
+      if (
+        !opts?.skipBackupToSecondary &&
+        this.secondaryProvider &&
+        this.secondaryProvider.isConfigured()
+      ) {
+        onProgress?.(92, "Backing up to secondary...");
+        secondaryBackedUp = await this.backupToSecondary(manifest, localFiles);
+      }
+
+      if (
+        provider.id === "github" &&
+        provider.trimHistory &&
+        settings.github.keepLastNCommits > 0
+      ) {
+        try {
+          onProgress?.(96, `Keeping last ${settings.github.keepLastNCommits} commit(s)...`);
+          const trimRes = await provider.trimHistory(settings.github.keepLastNCommits);
+          if (trimRes.trimmed && trimRes.newHeadRefSha) {
+            settings.lastRemoteHeadRefSha = trimRes.newHeadRefSha;
+            await this.persistState();
+          }
+        } catch {
+          // Non-fatal: the push commit itself succeeded safely.
+        }
+      }
+
+      onProgress?.(100, `Done (${Object.keys(newBlobs).length} uploaded)`);
+      this.setStatus(
+        pending.queuedConflicts.length > 0 ? "conflict" : "synced",
+        `Synced revision ${revisionId.slice(0, 8)}`,
+      );
+      return {
+        pushed: true,
+        revisionId,
+        uploadedBlobCount: Object.keys(newBlobs).length,
+        secondaryBackedUp,
+      };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      pending.lastError = msg;
+      if (err instanceof RateLimitError) {
+        pending.rateLimitedUntil = err.retryAtMs;
+      }
+      await this.persistState();
+      this.setStatus("error", msg);
+      throw err;
+    }
+  }
+
+  /**
+   * One-way encrypted backup to the secondary provider.
+   * Never reads remote diffs to alter local files.
+   */
+  async backupToSecondary(
+    manifest: SyncManifest,
+    localFiles: Record<string, LocalFileSnapshot>,
+  ): Promise<boolean> {
+    const sec = this.secondaryProvider;
+    if (!sec || !sec.isConfigured() || !this.syncVaultHeader || !this.syncDek) {
+      return false;
+    }
+    const head = await sec.getRemoteHead();
+    const existingHeader = head.exists ? await sec.readVaultHeader() : null;
+    const newBlobs: Record<string, Uint8Array> = {};
+    const retainedObjectIds = new Set<string>();
+    const backupFiles: Record<string, SyncFileEntry> = {};
+
+    for (const [logicalPath, snap] of Object.entries(localFiles)) {
+      const rawBytes = await this.storage.readBytes(logicalPath);
+      const encBlob = await this.encryptBlobBytes(rawBytes);
+      const remoteObjectId = `obj/${await randomIdHex(16)}.asb`;
+      newBlobs[remoteObjectId] = encBlob;
+      retainedObjectIds.add(remoteObjectId);
+      backupFiles[logicalPath] = {
+        logicalPath,
+        remoteObjectId,
+        contentHash: snap.contentHash,
+        plainSize: snap.plainSize,
+        lockState: snap.lockState,
+        ...(snap.lockScopeId ? { lockScopeId: snap.lockScopeId } : {}),
+      };
+    }
+    const backupManifest: SyncManifest = {
+      ...manifest,
+      files: backupFiles,
+    };
+    const manifestBytes = await this.encryptManifestBytes(backupManifest);
+    await sec.commitRevision({
+      expectedHeadRefSha: head.headRefSha,
+      revisionId: manifest.revisionId,
+      vaultHeader: existingHeader ? undefined : this.syncVaultHeader,
+      manifestBytes,
+      newBlobs,
+      retainedObjectIds,
+    });
+    return true;
+  }
+
+  async swapPrimaryAndSecondary(): Promise<void> {
+    const s = this.getSettings();
+    const oldPrimary = s.primaryProvider;
+    s.primaryProvider = s.secondaryProvider;
+    s.secondaryProvider = oldPrimary;
+    const tmp = this.primaryProvider;
+    this.primaryProvider = this.secondaryProvider;
+    this.secondaryProvider = tmp;
+    await this.persistState();
+    this.refreshIdleStatus();
+  }
+}

@@ -1,0 +1,24 @@
+{
+  "name": "astralsync",
+  "version": "0.1.0",
+  "description": "Private encrypted journal plugin for Obsidian (desktop & mobile) with Argon2id + XChaCha20-Poly1305 and optional encrypted sync.",
+  "main": "main.js",
+  "license": "MIT",
+  "private": true,
+  "scripts": {
+    "build": "node esbuild.config.mjs production",
+    "dev": "node esbuild.config.mjs",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test tests/*.test.mjs",
+    "vectors": "node scripts/generate-vectors.mjs"
+  },
+  "dependencies": {
+    "libsodium-wrappers-sumo": "^0.9.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "esbuild": "^0.28.2",
+    "obsidian": "^1.12.0",
+    "typescript": "^5.8.0"
+  }
+}
