@@ -1229,69 +1229,24 @@ export class SyncEngine {
         }
       }
 
-      // Group existing packed base entries by remoteObjectId so clean packs can be reused untouched.
-      const basePackMembers = new Map<string, SyncFileEntry[]>();
-      if (encryptedSync && baseManifest) {
-        for (const baseEntry of Object.values(baseManifest.files)) {
-          if (baseEntry.packOffset === undefined) continue;
-          const list = basePackMembers.get(baseEntry.remoteObjectId) ?? [];
-          list.push(baseEntry);
-          basePackMembers.set(baseEntry.remoteObjectId, list);
-        }
-      }
-
-      const cleanPackIds = new Set<string>();
-      for (const [packId, members] of basePackMembers.entries()) {
-        const allMatch = members.every((m) => {
-          const snap = localFiles[m.logicalPath];
-          return (
-            snap !== undefined &&
-            snap.plainSize <= this.packThresholdBytes &&
-            m.contentHash === snap.contentHash &&
-            m.plainSize === snap.plainSize &&
-            m.lockState === snap.lockState &&
-            m.lockScopeId === snap.lockScopeId
-          );
-        });
-        if (allMatch) {
-          cleanPackIds.add(packId);
-          retainedObjectIds.add(packId);
-          for (const m of members) {
-            manifestFiles[m.logicalPath] = m;
-          }
-        }
-      }
-
+      // Only upload NEW or CHANGED files! Unchanged files (including unchanged siblings
+      // inside existing immutable ASPK pack blocks) keep pointing directly to their
+      // existing remoteObjectId/packOffset/segments so a 1-file edit never re-uploads a
+      // full 7 MiB block.
       const smallFilesToPack: Array<{ logicalPath: string; snap: LocalFileSnapshot }> = [];
 
       for (const [logicalPath, snap] of entries) {
         processed++;
         const pct = 30 + Math.round((processed / total) * 35);
-        if (encryptedSync && snap.plainSize <= this.packThresholdBytes) {
-          const baseEntry = baseManifest?.files[logicalPath];
-          if (
-            baseEntry &&
-            baseEntry.packOffset !== undefined &&
-            cleanPackIds.has(baseEntry.remoteObjectId)
-          ) {
-            onProgress?.(pct, `Unchanged ${processed}/${entries.length}`);
-            continue;
-          }
-          smallFilesToPack.push({ logicalPath, snap });
-          onProgress?.(pct, `Queued ${processed}/${entries.length}`);
-          continue;
-        }
-
         const baseEntry = baseManifest?.files[logicalPath];
         if (
           baseEntry &&
-          baseEntry.packOffset === undefined &&
           baseEntry.contentHash === snap.contentHash &&
           baseEntry.plainSize === snap.plainSize &&
           baseEntry.lockState === snap.lockState &&
           baseEntry.lockScopeId === snap.lockScopeId
         ) {
-          // Reuse unchanged encrypted remote object (single-file or multi-segment)
+          // Reuse unchanged encrypted remote object (standalone, segmented, or inside an existing pack block).
           manifestFiles[logicalPath] = baseEntry;
           if (baseEntry.segments && baseEntry.segments.length > 0) {
             for (const seg of baseEntry.segments) retainedObjectIds.add(seg.remoteObjectId);
@@ -1299,6 +1254,12 @@ export class SyncEngine {
             retainedObjectIds.add(baseEntry.remoteObjectId);
           }
           onProgress?.(pct, `Unchanged ${processed}/${entries.length}`);
+          continue;
+        }
+
+        if (encryptedSync && snap.plainSize <= this.packThresholdBytes) {
+          smallFilesToPack.push({ logicalPath, snap });
+          onProgress?.(pct, `Queued ${processed}/${entries.length}`);
           continue;
         }
         onProgress?.(pct, `Encrypting ${processed}/${entries.length}`);
@@ -1385,6 +1346,42 @@ export class SyncEngine {
         });
       }
 
+      const blobCount = Object.keys(newBlobs).length;
+      const currentKeyring = this.lockManager.getScopes();
+      const basePaths = baseManifest ? Object.keys(baseManifest.files) : [];
+      const nextPaths = Object.keys(manifestFiles);
+      const hasDeletions = basePaths.some((p) => !(p in manifestFiles));
+      const keyringChanged =
+        Boolean(baseManifest) &&
+        JSON.stringify(baseManifest?.keyring ?? {}) !== JSON.stringify(currentKeyring);
+
+      if (
+        baseManifest &&
+        blobCount === 0 &&
+        !hasDeletions &&
+        !keyringChanged &&
+        basePaths.length === nextPaths.length
+      ) {
+        pending.pendingLocalChanges = [];
+        pending.skippedLargeFiles = skippedLargeFiles;
+        pending.lastError = null;
+        pending.lastAttemptAt = new Date(this.nowFn()).toISOString();
+        await this.persistState();
+        onProgress?.(100, "Already up to date (0 files changed)");
+        this.setStatus(
+          pending.queuedConflicts.length > 0 ? "conflict" : "synced",
+          "Already up to date",
+        );
+        return {
+          pushed: true,
+          revisionId: baseManifest.revisionId,
+          uploadedBlobCount: 0,
+          secondaryBackedUp: false,
+          skippedLargeFiles,
+          reason: "Already up to date (no changed files).",
+        };
+      }
+
       onProgress?.(78, "Encrypting file index...");
       const revisionId = await randomIdHex(16);
       const manifest: SyncManifest = {
@@ -1395,11 +1392,10 @@ export class SyncEngine {
         deviceName: settings.device.deviceName,
         syncedAt: new Date(this.nowFn()).toISOString(),
         files: manifestFiles,
-        keyring: this.lockManager.getScopes(),
+        keyring: currentKeyring,
       };
       const manifestBytes = await this.encryptManifestBytes(manifest);
 
-      const blobCount = Object.keys(newBlobs).length;
       onProgress?.(82, `Uploading ${blobCount} encrypted block(s)...`);
       const commit = await provider.commitRevision({
         expectedHeadRefSha: head.headRefSha,

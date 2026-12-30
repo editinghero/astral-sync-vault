@@ -250,20 +250,44 @@ test("SyncEngine packs medium/small files into encrypted blocks, splits oversize
   assert.equal(devA.state.baseManifest.files["small/f0.bin"].remoteObjectId, packOfF0);
   assert.deepEqual(devA.state.baseManifest.files["docs/large.pdf"].segments, pdfSegmentsAfterP2);
 
-  // Device B pulls ALL files cleanly (multi-file packs + segmented PDF + markdown)
+  // Editing 1 file inside packOfF0 (which ALSO contains small/f1.bin!) ONLY uploads
+  // the single changed file (small/f0.bin), leaving its unchanged sibling small/f1.bin
+  // pointing directly at the original packOfF0 without re-uploading the whole pack!
+  const packOfF1Before = devA.state.baseManifest.files["small/f1.bin"].remoteObjectId;
+  assert.equal(packOfF1Before, packOfF0);
+  const f0New = new Uint8Array(5 * 1024);
+  f0New.fill(42);
+  await devA.storage.writeBytes("small/f0.bin", f0New);
+  const p4 = await devA.engine.pushLocal({ manual: true, ignoreCooldown: true });
+  assert.equal(p4.uploadedBlobCount, 1);
+  assert.equal(devA.state.baseManifest.files["small/f1.bin"].remoteObjectId, packOfF0);
+  const f0DeltaId = devA.state.baseManifest.files["small/f0.bin"].remoteObjectId;
+  assert.notEqual(f0DeltaId, packOfF0);
+  const latestCommitP4 = remote.commits[remote.commits.length - 1];
+  assert.ok(latestCommitP4.tree.get(f0DeltaId).byteLength < 6 * 1024, "Delta upload must contain only the 1 changed 5 KiB file, not the whole pack");
+
+  // Pushing again with 0 changed files uploads 0 blobs and creates no extra commit!
+  const commitsBeforeNoop = remote.commits.length;
+  const p5 = await devA.engine.pushLocal({ manual: true, ignoreCooldown: true });
+  assert.equal(p5.pushed, true);
+  assert.equal(p5.uploadedBlobCount, 0);
+  assert.equal(remote.commits.length, commitsBeforeNoop);
+
+  // Device B pulls ALL files cleanly (multi-file packs + delta file + segmented PDF + markdown)
   await devB.engine.initializeOrUnlockSyncKey("pack-master-pw");
   const pullB = await devB.engine.runAutoDrivePullStep();
   assert.equal(pullB.autoApplied.length, 7);
   assert.ok(bytesEqual(await devB.storage.readBytes("docs/large.pdf"), bigPdf2));
   assert.ok(bytesEqual(await devB.storage.readBytes("small/f4.bin"), f4New));
+  assert.ok(bytesEqual(await devB.storage.readBytes("small/f0.bin"), f0New));
   assert.equal(utf8Decode(await devB.storage.readBytes("notes/hello.md")), "hello markdown");
 
-  const f0Expected = new Uint8Array(5 * 1024);
-  f0Expected.fill(1);
-  f0Expected[0] = 0x89;
-  assert.ok(bytesEqual(await devB.storage.readBytes("small/f0.bin"), f0Expected));
+  const f1Expected = new Uint8Array(5 * 1024);
+  f1Expected.fill(2);
+  f1Expected[0] = 0x89;
+  assert.ok(bytesEqual(await devB.storage.readBytes("small/f1.bin"), f1Expected));
 
-  // Verify standalone scripts/offline-decrypt.mjs --extract-pack recovers packed files!
+  // Verify standalone scripts/offline-decrypt.mjs --extract-pack recovers packed sibling f1.bin!
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "as-pack-"));
   try {
     const vhPath = path.join(tmpDir, "astralsync.vault.json");
@@ -277,7 +301,7 @@ test("SyncEngine packs medium/small files into encrypted blocks, splits oversize
       ["scripts/offline-decrypt.mjs", blobPath, "--extract-pack", outDir, "--vault-header", vhPath, "--password-stdin"],
       { input: "pack-master-pw\n", stdio: ["pipe", "pipe", "pipe"] },
     );
-    assert.ok(bytesEqual(new Uint8Array(fs.readFileSync(path.join(outDir, "small/f0.bin"))), f0Expected));
+    assert.ok(bytesEqual(new Uint8Array(fs.readFileSync(path.join(outDir, "small/f1.bin"))), f1Expected));
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
