@@ -1118,3 +1118,92 @@ test("empty remote has zero false conflicts, local-only files never queue as con
   await eng.scanLocalFiles();
   assert.equal(readCount, 4);
 });
+
+test("secondary backup reuses primary encrypted blobs, uploads only changed blocks, and resets progress bar cleanly", async () => {
+  const pri = new MemorySyncProvider("Primary");
+  const secSrv = makeDriveMockServer();
+  const gdCfg = {
+    clientId: "cid",
+    clientSecret: "",
+    accessToken: "atk",
+    refreshToken: "",
+    tokenExpiresAt: Date.now() + 3600_000,
+    rootFolderId: "",
+    startPageToken: "",
+    pollIntervalSeconds: 15,
+  };
+  const sec = new GoogleDriveSyncProvider(() => gdCfg, async () => undefined, secSrv.http);
+  const st = makeMemoryStorage();
+  await st.writeBytes("a.md", utf8Encode("alpha"));
+  await st.writeBytes("b.md", utf8Encode("beta"));
+  // Track local reads explicitly during push; secondary must NEVER re-read local files.
+  let localReads = 0;
+  const countedStorage = {
+    ...st,
+    async readBytes(p) {
+      localReads++;
+      return st.readBytes(p);
+    },
+  };
+  const settings = makeSettings("d-reuse", "PC", gdCfg, true);
+  let base = null;
+  const eng = new SyncEngine({
+    storage: countedStorage,
+    lockManager: new LockManager(),
+    getSettings: () => settings,
+    getPending: () => makePending(),
+    getBaseManifest: () => base,
+    setBaseManifest: (m) => {
+      base = m;
+    },
+    persistState: async () => undefined,
+    getConfigDir: () => ".obsidian",
+    packThresholdBytes: 0, // force standalone encrypted blobs per file so incremental upload count is exact
+    packTargetBytes: 7 * 1024 * 1024,
+  });
+  eng.setProviders(pri, sec);
+  await eng.initializeOrUnlockSyncKey("reuse-pw");
+
+  const priEvents = [];
+  const secEvents = [];
+  const p1 = await eng.pushLocal({
+    manual: true,
+    onProgress: (pct, step) => priEvents.push({ pct, step }),
+    onSecondaryProgress: (pct, step) => secEvents.push({ pct, step }),
+  });
+  assert.equal(p1.pushed, true);
+  assert.equal(p1.uploadedBlobCount, 2);
+  assert.equal(p1.secondaryBackedUp, true);
+  assert.ok(priEvents.some((e) => e.pct === 100 && e.step.includes("Completed primary backup")));
+  assert.equal(secEvents[0].pct, 0);
+  assert.ok(secEvents[0].step.includes("Starting secondary backup"));
+  assert.equal(secEvents[secEvents.length - 1].pct, 100);
+  const uploadsAfterP1 = secSrv.requests.filter(
+    (r) => r.method === "POST" && r.url.includes("uploadType=resumable"),
+  ).length;
+  // First push uploads vault header + 2 blobs + manifest = 4 resumable creates.
+  assert.equal(uploadsAfterP1, 4);
+
+  // Edit ONLY 1 file ("b.md"). Primary reads each file to scan (2 reads + 1 read to encrypt "b.md" = 3),
+  // and secondary must upload ONLY the 1 changed blob (NOT "a.md", NOT vault header)!
+  localReads = 0;
+  await st.writeBytes("b.md", utf8Encode("beta updated"));
+  const p2 = await eng.pushLocal({
+    manual: true,
+    onProgress: () => undefined,
+    onSecondaryProgress: () => undefined,
+  });
+  assert.equal(p2.pushed, true);
+  assert.equal(p2.uploadedBlobCount, 1);
+  assert.equal(p2.secondaryBackedUp, true);
+  assert.equal(localReads, 3); // zero extra reads for secondary!
+  const newUploadsP2 =
+    secSrv.requests.filter((r) => r.method === "POST" && r.url.includes("uploadType=resumable")).length -
+    uploadsAfterP1;
+  assert.equal(newUploadsP2, 1); // ONLY the 1 changed encrypted block was created on Drive!
+  // Primary and secondary share identical object IDs!
+  assert.equal(
+    Buffer.from(await pri.readLatestManifest()).equals(Buffer.from(await sec.readLatestManifest())),
+    true,
+  );
+});

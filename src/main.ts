@@ -2305,6 +2305,7 @@ export default class AstralSyncPlugin extends Plugin {
               manual: true,
               afterDiffReview: true,
               onProgress: (pct, step) => this.setProgress(true, pct, step),
+              onSecondaryProgress: (pct, step) => this.setProgress(true, pct, step),
             });
             this.setProgress(false, res.pushed ? 100 : 0, res.pushed ? "Push complete" : "");
             const secMsg = res.secondaryError
@@ -2351,7 +2352,15 @@ export default class AstralSyncPlugin extends Plugin {
         }
         const res = await this.syncEngine.pushLocal({
           manual: true,
-          onProgress: (pct, step) => this.setProgress(true, 40 + Math.round(pct * 0.6), step),
+          onProgress: (pct, step) =>
+            this.setProgress(
+              true,
+              pct === 100 && step.startsWith("Completed primary")
+                ? 100
+                : 40 + Math.round(pct * 0.6),
+              step,
+            ),
+          onSecondaryProgress: (pct, step) => this.setProgress(true, pct, step),
         });
         this.setProgress(
           false,

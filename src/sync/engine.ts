@@ -1283,6 +1283,8 @@ export class SyncEngine {
     /** Set true ONLY after user reviewed remote differences in the diff table. */
     afterDiffReview?: boolean;
     onProgress?: (pct: number, step: string) => void;
+    /** Optional separate progress callback that starts fresh at 0% for secondary backup. */
+    onSecondaryProgress?: (pct: number, step: string) => void;
   }): Promise<PushResult> {
     this.assertNetworkAllowed();
     const settings = this.getSettings();
@@ -1525,10 +1527,13 @@ export class SyncEngine {
           this.secondaryProvider.isConfigured() &&
           !this.isSameRemoteProvider(provider, this.secondaryProvider)
         ) {
-          onProgress?.(92, `Backing up to ${this.secondaryProvider.displayName}...`);
+          onProgress?.(100, `Completed primary backup (up to date)`);
+          await this.yieldUi();
+          const secProgress = opts?.onSecondaryProgress ?? onProgress;
           try {
             secondaryBackedUp = await this.backupToSecondary(baseManifest, localFiles, {
               onlyIfOutOfSync: true,
+              onProgress: secProgress,
             });
           } catch (secErr) {
             secondaryError = secErr instanceof Error ? secErr.message : String(secErr);
@@ -1539,12 +1544,11 @@ export class SyncEngine {
         pending.lastError = secondaryError ? `Secondary backup failed: ${secondaryError}` : null;
         pending.lastAttemptAt = new Date(this.nowFn()).toISOString();
         await this.persistState();
-        onProgress?.(
-          100,
-          secondaryBackedUp
-            ? "Already up to date (secondary backed up)"
-            : "Already up to date (0 files changed)",
-        );
+        if (!secondaryBackedUp && !secondaryError) {
+          onProgress?.(100, "Already up to date (0 files changed)");
+        } else if (secondaryBackedUp) {
+          (opts?.onSecondaryProgress ?? onProgress)?.(100, "Secondary backup complete");
+        }
         this.setStatus(
           pending.queuedConflicts.length > 0 ? "conflict" : "synced",
           secondaryError ? "Primary up to date (secondary failed)" : "Already up to date",
@@ -1608,24 +1612,6 @@ export class SyncEngine {
       pending.lastAttemptAt = manifest.syncedAt;
       await this.persistState();
 
-      let secondaryBackedUp = false;
-      let secondaryError: string | undefined;
-      if (
-        !opts?.skipBackupToSecondary &&
-        this.secondaryProvider &&
-        this.secondaryProvider.isConfigured() &&
-        !this.isSameRemoteProvider(provider, this.secondaryProvider)
-      ) {
-        onProgress?.(92, `Backing up to ${this.secondaryProvider.displayName}...`);
-        try {
-          secondaryBackedUp = await this.backupToSecondary(manifest, localFiles);
-        } catch (secErr) {
-          secondaryError = secErr instanceof Error ? secErr.message : String(secErr);
-          pending.lastError = `Secondary backup failed: ${secondaryError}`;
-          await this.persistState();
-        }
-      }
-
       if (
         provider.id === "github" &&
         provider.trimHistory &&
@@ -1643,7 +1629,37 @@ export class SyncEngine {
         }
       }
 
-      onProgress?.(100, `Done (${Object.keys(newBlobs).length} uploaded)`);
+      onProgress?.(100, `Completed primary backup (${provider.displayName})`);
+      await this.yieldUi();
+
+      let secondaryBackedUp = false;
+      let secondaryError: string | undefined;
+      if (
+        !opts?.skipBackupToSecondary &&
+        this.secondaryProvider &&
+        this.secondaryProvider.isConfigured() &&
+        !this.isSameRemoteProvider(provider, this.secondaryProvider)
+      ) {
+        const secProgress = opts?.onSecondaryProgress ?? onProgress;
+        try {
+          secondaryBackedUp = await this.backupToSecondary(manifest, localFiles, {
+            primaryNewBlobs: newBlobs,
+            primaryManifestBytes: manifestBytes,
+            primaryRetainedObjectIds: retainedObjectIds,
+            onProgress: secProgress,
+          });
+        } catch (secErr) {
+          secondaryError = secErr instanceof Error ? secErr.message : String(secErr);
+          pending.lastError = `Secondary backup failed: ${secondaryError}`;
+          await this.persistState();
+        }
+      }
+
+      if (secondaryBackedUp) {
+        (opts?.onSecondaryProgress ?? onProgress)?.(100, "Secondary backup complete");
+      } else if (!secondaryError) {
+        onProgress?.(100, `Done (${Object.keys(newBlobs).length} uploaded)`);
+      }
       this.setStatus(
         pending.queuedConflicts.length > 0 ? "conflict" : "synced",
         secondaryError
@@ -1680,10 +1696,30 @@ export class SyncEngine {
     return a.id !== "memory" && a.id === b.id;
   }
 
+  private collectEntryObjectIds(entry: SyncFileEntry): string[] {
+    if (entry.segments && entry.segments.length > 0) {
+      return entry.segments.map((s) => s.remoteObjectId);
+    }
+    return [entry.remoteObjectId];
+  }
+
+  /**
+   * Mirrors the primary backup's already-encrypted blocks and manifest to the
+   * secondary provider. Never re-reads or re-encrypts local files: unchanged
+   * blocks already on secondary are skipped, newly pushed blocks are reused
+   * directly from memory, and older blocks missing on secondary are copied
+   * verbatim from the primary provider.
+   */
   async backupToSecondary(
     manifest: SyncManifest,
-    localFiles: Record<string, LocalFileSnapshot>,
-    opts?: { onlyIfOutOfSync?: boolean },
+    _localFiles?: Record<string, LocalFileSnapshot>,
+    opts?: {
+      onlyIfOutOfSync?: boolean;
+      primaryNewBlobs?: Record<string, Uint8Array>;
+      primaryManifestBytes?: Uint8Array;
+      primaryRetainedObjectIds?: Set<string>;
+      onProgress?: (pct: number, step: string) => void;
+    },
   ): Promise<boolean> {
     const sec = this.secondaryProvider;
     if (!sec || !sec.isConfigured() || this.isSameRemoteProvider(this.primaryProvider, sec)) {
@@ -1693,89 +1729,92 @@ export class SyncEngine {
     if (encryptedSync && (!this.syncVaultHeader || !this.syncDek)) {
       return false;
     }
+    const onSecProgress = opts?.onProgress;
+    onSecProgress?.(0, `Starting secondary backup (${sec.displayName})...`);
+    await this.yieldUi();
+
     const head = await sec.getRemoteHead();
-    if (opts?.onlyIfOutOfSync && head.exists) {
+    const secObjectIds = new Set<string>();
+    if (head.exists) {
       try {
         const secManifestBytes = await sec.readLatestManifest();
         if (secManifestBytes) {
           const secManifest = await this.decryptManifestBytes(secManifestBytes);
-          if (secManifest.revisionId === manifest.revisionId) {
+          if (opts?.onlyIfOutOfSync && secManifest.revisionId === manifest.revisionId) {
             return false;
+          }
+          for (const entry of Object.values(secManifest.files)) {
+            for (const oid of this.collectEntryObjectIds(entry)) {
+              secObjectIds.add(oid);
+            }
           }
         }
       } catch {
         // Proceed to overwrite/repair secondary if its manifest cannot be read/decrypted.
       }
     }
+
     const existingHeader = encryptedSync && head.exists ? await sec.readVaultHeader() : null;
-    const newBlobs: Record<string, Uint8Array> = {};
-    const retainedObjectIds = new Set<string>();
-    const backupFiles: Record<string, SyncFileEntry> = {};
-
-    const maxEncryptBytes = this.getMaxEncryptBytes();
-    const smallFilesToPack: Array<{ logicalPath: string; snap: LocalFileSnapshot }> = [];
-
-    for (const [logicalPath, snap] of Object.entries(localFiles)) {
-      if (encryptedSync && snap.plainSize > maxEncryptBytes) {
-        continue;
+    const retainedObjectIds = opts?.primaryRetainedObjectIds
+      ? new Set(opts.primaryRetainedObjectIds)
+      : new Set<string>();
+    if (!opts?.primaryRetainedObjectIds) {
+      for (const entry of Object.values(manifest.files)) {
+        for (const oid of this.collectEntryObjectIds(entry)) {
+          retainedObjectIds.add(oid);
+        }
       }
-      if (encryptedSync && snap.plainSize <= this.packThresholdBytes) {
-        smallFilesToPack.push({ logicalPath, snap });
-        continue;
-      }
-      const rawBytes = await this.storage.readBytes(logicalPath);
-      if (encryptedSync && rawBytes.byteLength > maxEncryptBytes) {
-        continue;
-      }
-      if (encryptedSync && rawBytes.byteLength > this.packTargetBytes) {
-        backupFiles[logicalPath] = await this.encryptLargeFileIntoSegments(
-          logicalPath,
-          snap,
-          rawBytes,
-          newBlobs,
-          retainedObjectIds,
-        );
-        continue;
-      }
-      const encBlob = await this.encryptBlobBytes(rawBytes);
-      const remoteObjectId = `obj/${await randomIdHex(16)}.asb`;
-      newBlobs[remoteObjectId] = encBlob;
-      retainedObjectIds.add(remoteObjectId);
-      backupFiles[logicalPath] = {
-        logicalPath,
-        remoteObjectId,
-        contentHash: snap.contentHash,
-        plainSize: snap.plainSize,
-        lockState: snap.lockState,
-        ...(snap.lockScopeId ? { lockScopeId: snap.lockScopeId } : {}),
-      };
     }
 
-    if (smallFilesToPack.length > 0) {
-      await this.buildAndEncryptSmallFilePacks({
-        items: smallFilesToPack,
-        newBlobs,
-        retainedObjectIds,
-        manifestFiles: backupFiles,
-        saveBaseSnapshots: false,
-      });
+    const missingObjectIds = Array.from(retainedObjectIds).filter((oid) => !secObjectIds.has(oid));
+    const secNewBlobs: Record<string, Uint8Array> = {};
+    const primary = this.primaryProvider;
+
+    let copiedFromPrimary = 0;
+    const toDownload = missingObjectIds.filter((oid) => !opts?.primaryNewBlobs?.[oid]);
+    for (const oid of missingObjectIds) {
+      const fromMem = opts?.primaryNewBlobs?.[oid];
+      if (fromMem) {
+        secNewBlobs[oid] = fromMem;
+        continue;
+      }
+      if (!primary || !primary.isConfigured()) {
+        throw new Error(`Secondary backup missing encrypted block ${oid} (primary unavailable).`);
+      }
+      copiedFromPrimary++;
+      const dlPct = 5 + Math.round((copiedFromPrimary / Math.max(1, toDownload.length)) * 25);
+      onSecProgress?.(
+        dlPct,
+        `Copying encrypted block ${copiedFromPrimary}/${toDownload.length} from primary...`,
+      );
+      secNewBlobs[oid] = await primary.downloadBlob(oid);
     }
-    const backupManifest: SyncManifest = {
-      ...manifest,
-      files: backupFiles,
-    };
-    const manifestBytes = await this.encryptManifestBytes(backupManifest);
+
+    const manifestBytes =
+      opts?.primaryManifestBytes ?? (await this.encryptManifestBytes(manifest));
+    const uploadTotal = Object.keys(secNewBlobs).length;
+    if (uploadTotal === 0) {
+      onSecProgress?.(85, `Updating secondary index (${sec.displayName})...`);
+    } else {
+      onSecProgress?.(30, `Uploading ${uploadTotal} changed block(s) to ${sec.displayName}...`);
+    }
+    const headerChanged =
+      encryptedSync &&
+      this.syncVaultHeader &&
+      JSON.stringify(existingHeader) !== JSON.stringify(this.syncVaultHeader);
     await sec.commitRevision({
       expectedHeadRefSha: head.headRefSha,
       revisionId: manifest.revisionId,
-      vaultHeader:
-        encryptedSync && !existingHeader && this.syncVaultHeader
-          ? this.syncVaultHeader
-          : undefined,
+      vaultHeader: headerChanged ? this.syncVaultHeader! : undefined,
       manifestBytes,
-      newBlobs,
+      newBlobs: secNewBlobs,
       retainedObjectIds,
+      onUploadProgress: (done, totalBlobs) => {
+        const upPct = 30 + Math.round((done / Math.max(1, totalBlobs)) * 65);
+        onSecProgress?.(upPct, `Uploading to secondary ${done}/${totalBlobs}...`);
+      },
     });
+    onSecProgress?.(100, "Secondary backup complete");
     return true;
   }
 
