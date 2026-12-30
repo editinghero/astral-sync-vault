@@ -32,9 +32,9 @@ export function toBase64(bytes: Uint8Array): string {
     const parts: string[] = [];
     for (let off = 0; off < len; off += CHUNK) {
       const end = Math.min(len, off + CHUNK);
-      const chars: string[] = new Array(end - off);
+      const chars: string[] = [];
       for (let i = off; i < end; i++) {
-        chars[i - off] = String.fromCharCode(bytes[i]);
+        chars.push(String.fromCharCode(bytes[i]));
       }
       parts.push(btoa(chars.join("")));
     }

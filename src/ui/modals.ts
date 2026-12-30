@@ -1621,7 +1621,7 @@ export class GuideModal extends Modal {
     const tips = contentEl.createEl("ul");
     for (const t of [
       "Best for journaling, small private notes, and multiple smaller vaults. For large projects, use Windows/PC only because phones take longer to encrypt and decrypt.",
-      "Keeping the vault unlocked locally is fast. Only tapping Lock encrypts notes and attachments on disk (never .obsidian settings, themes, or plugins).",
+      "Keeping the vault unlocked locally is fast. Only tapping Lock encrypts notes and attachments on disk (never Obsidian settings, themes, or plugins).",
       "The master password page appears on launch only when the vault is locked, or if you enable the optional screen-lock toggle in Settings.",
       "Remote sync backs up notes, attachments, settings, themes, snippets, and other plugins (excluding AstralSync data/tokens, workspace files, caches, and vault paths). First-time Setup can restore the full vault or only themes, plugins, and settings.",
       "Initial uploads group files up to 7 MiB into 7-8 MiB encrypted blocks and split larger files into segments. Later Push runs upload only new or changed files.",

@@ -1442,7 +1442,7 @@ export class SyncEngine {
         deviceId: settings.device.deviceId,
         deviceName: settings.device.deviceName,
         syncedAt: new Date(this.nowFn()).toISOString(),
-        configDir: this.getConfigDir().replace(/\\/g, "/").replace(/^\/+|\/+$/g, "") || ".obsidian",
+        configDir: this.getConfigDir().replace(/\\/g, "/").replace(/^\/+|\/+$/g, "") || undefined,
         files: manifestFiles,
         keyring: currentKeyring,
       };
