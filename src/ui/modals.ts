@@ -1439,7 +1439,7 @@ export class GuideModal extends Modal {
       "If you want AstralSync to create the private repo for you: pick All repositories, then set Contents: Read and write AND Administration: Read and write (or Repository creation: Write if shown). In Setup, type a name and tap Create repo.",
       "If you already created an empty private repo yourself (narrower access): no repo-creation or Administration permission is needed. Pick Only select repositories, choose your repo, and set only Contents: Read and write.",
       "Generate and copy the token, paste it into AstralSync, and tap Load my repos. Your username is detected automatically. Tokens are stored encrypted in Obsidian Keychain (not data.json).",
-      "Select your private repo from the list. Empty repos initialize automatically (if GitHub returns 404, verify 'Contents: Read and write' access or enable 'Add a README file' when creating the repo).",
+      "Select your private repo from the list. Setup never uploads automatically; tap Push on Home when ready (empty repos initialize automatically during Push; if GitHub returns 404, verify 'Contents: Read and write' access or enable 'Add a README file' when creating the repo).",
     ]) {
       patSteps.createEl("li", { text: s });
     }
@@ -1475,13 +1475,15 @@ export class GuideModal extends Modal {
     contentEl.createEl("h3", { text: "5. Passwords, Push, Pull & Recovery" });
     const tips = contentEl.createEl("ul");
     for (const t of [
-      "Encryption is best for general notes and journals (up to 15 MiB per file on mobile). A private repo already gives baseline privacy; enable encryption for extra protection against the cloud host.",
-      "Large files/attachments (videos, big PDFs) and large databases cannot be encrypted cleanly on mobile. Encrypted images/PDFs also cannot render in Obsidian's built-in viewer until you Remove lock or offline-decrypt them.",
-      "One main password covers cloud sync and default locks; you can still set a custom password per note or folder.",
+      "All locking, unlocking, encryption, and decryption are manual (no background or idle auto-lock timers). Tap Lock at the top of Home to encrypt the vault, and close or reopen the master password page anytime.",
+      "Initial encrypted uploads group files up to 7 MiB into 7-8 MiB encrypted blocks and split larger files into segments. Later Push runs only encrypt and upload new or changed files.",
+      "Default file size limit is 15 MiB for mobile (Android/iOS) and low-RAM safety. You can override it (1-200 MiB) in Settings on Desktop. Oversized files are skipped with a warning and never uploaded unencrypted.",
+      "Encrypted images/PDFs cannot render in Obsidian's built-in viewer until unlocked, removed, or decrypted via scripts/offline-decrypt.mjs.",
+      "One main password covers cloud sync and vault/default locks; you can still set a custom password per note or folder.",
       "Forgotten passwords cannot be recovered.",
       "GitHub uses manual Push (30s cooldown). Pull checks the latest commit by default.",
       "Commit history limit defaults to 7 (set 0 to keep all commits forever). Use History / Restore commit to recover files from older commits.",
-      "Export a backup (.asexport) regularly. Recovery works offline without Obsidian via scripts/offline-decrypt.mjs.",
+      "Export a backup (.asexport) regularly. Recovery works offline without Obsidian via scripts/offline-decrypt.mjs (including --extract-pack for ASPK sync blocks).",
       "Do not run another sync service (iCloud, Dropbox, Syncthing, Obsidian Sync, Git) on the same vault.",
     ]) {
       tips.createEl("li", { text: t });

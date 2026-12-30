@@ -137,8 +137,17 @@ meta/revs/<revId>.asm   # Optional recent revision snapshot for history/audit (e
 obj/<32-hex>.asb        # Encrypted sync-blob envelopes (encrypted with syncDEK; random 16-byte hex IDs)
 ```
 
-- Locked files are uploaded as their **raw disk bytes** (already `lock-payload` ciphertext) wrapped inside a second `sync-blob` layer. The sync engine never needs item lock passwords to upload or download locked items.
-- Unlocked files are uploaded with their raw disk bytes wrapped inside a single `sync-blob` layer, leaving the local disk file completely unchanged.
+Each encrypted `obj/<32-hex>.asb` blob contains one of three plaintext payloads:
+
+1. **Multi-file binary pack (`ASPK\x00\x01\x00\x00`)**: used on encrypted uploads to group files `<= 7 MiB` into blocks targeting `7 MiB` (`8 MiB` hard cap) without base64 or JSON inflation. Layout (big-endian unsigned integers):
+   - `[0..8)`: magic bytes `41 53 50 4B 00 01 00 00` (`"ASPK\0\x01\0\0"`)
+   - `[8..12)`: `entryCount` (`uint32`)
+   - Repeated `entryCount` times: `pathLen` (`uint32`), `pathUtf8`, `dataLen` (`uint32`), raw `data` bytes.
+   - Inside the encrypted `SyncManifest`, each packed `SyncFileEntry` records `remoteObjectId`, `packOffset`, `packLength`, `plainSize`, and `contentHash` (BLAKE2b-256 hex). Trailing bytes, duplicate paths, traversal segments, offset mismatches, and hash mismatches are rejected.
+2. **File segment (`segments[]`)**: files larger than `7 MiB` (up to the user-configured max size, default `15 MiB`) are split into `<= 7 MiB` encrypted `obj/<32-hex>.asb` segments. `SyncFileEntry.segments[]` lists `{ remoteObjectId, offset, length }` in order, and the reconstructed file is verified against `plainSize` and `contentHash`.
+3. **Single-file payload**: legacy single-file blobs and unencrypted-mode raw uploads.
+
+Incremental pushes leave existing remote pack blocks and segments immutable: unchanged files keep pointing to their original `remoteObjectId` / `packOffset` / `segments[]`, so only new or edited files are encrypted and uploaded. Locked files on disk are wrapped as their raw ciphertext inside the `sync-blob` layer, so the sync engine never needs item lock passwords to upload or download locked items.
 
 ## 5. Offline Decryption
 
@@ -146,9 +155,10 @@ Use `scripts/offline-decrypt.mjs` (zero dependency on Obsidian; requires only No
 
 ```bash
 node scripts/offline-decrypt.mjs <input-file> [output-file]
+node scripts/offline-decrypt.mjs obj/<id>.asb --extract-pack <out-dir> --vault-header astralsync.vault.json
 ```
 
-Prompts for the password (hidden input when run in a TTY, or `--password-stdin` for automation/tests). Works on ASCII-armored `.md` files, raw binary `.asenc`/`.asb`/`.asm` files, and with `--vault-header astralsync.vault.json` for remote sync blobs/manifests that inherit `syncDEK`.
+Prompts for the password (hidden input when run in a TTY, or `--password-stdin` for automation/tests). Works on ASCII-armored `.md` files, raw binary `.asenc`/`.asb`/`.asm` files, `.asexport` archives (`--extract-export`), and `ASPK` multi-file sync blocks (`--extract-pack`) with `--vault-header astralsync.vault.json`.
 
 ## 6. Test Vectors
 

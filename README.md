@@ -4,7 +4,7 @@ A private journal plugin for Obsidian (desktop and mobile) that encrypts notes, 
 
 Sync is optional and works strictly with your own account (no AstralSync servers, telemetry, or subscriptions).
 
-> Status: early prototype (`0.1.1`). It has not had an independent security review. Test locking, syncing, and offline recovery on a throwaway vault before using it for notes you cannot afford to lose.
+> Status: early prototype. It has not had an independent security review. Test locking, syncing, and offline recovery on a throwaway vault before using it for notes you cannot afford to lose.
 
 ## Should You Enable Encryption?
 
@@ -14,22 +14,25 @@ Enable AstralSync encryption (and encrypted backup uploads) primarily for **gene
 
 Before turning it on, know the downsides:
 
-- **Large files and databases do not encrypt well on mobile.** Obsidian plugins load whole files into memory in WebView, so AstralSync enforces a **15 MiB per-file ceiling** for encryption. Keep large videos, big PDFs, archives, and databases out of encrypted vaults (or use unencrypted backup mode and lock only sensitive notes).
+- **Large files and databases do not encrypt well on mobile.** Obsidian plugins load whole files into memory in WebView, so AstralSync defaults to a **15 MiB per-file limit** for mobile (Android/iOS) and low-RAM safety. You can raise this in **Settings > Max file size for encryption (MiB)** (`1-200 MiB`, mainly for Desktop). Files above the limit are **skipped without canceling the run** and listed in a warning box and modal (never uploaded unencrypted).
 - **Forgotten passwords mean permanent data loss.** There is no reset button or recovery key service.
-- **Encrypted images and PDFs cannot display inline** inside Obsidian's built-in viewer while locked on disk; use **Remove lock** or `scripts/offline-decrypt.mjs` to view them.
+- **Encrypted images and PDFs cannot display inline** inside Obsidian's built-in viewer while locked on disk; use **Unlock**, **Remove lock**, or `scripts/offline-decrypt.mjs` to view them.
 - **Search, links, and tags** inside locked files are not indexed by Obsidian while encrypted.
 - **Local names stay visible.** Local file and folder names are not encrypted on disk so Obsidian links keep working.
 
 ## Features
 
-- **Selective local encryption** via `libsodium-wrappers-sumo` (Argon2id `64 MiB`, `3` iterations + XChaCha20-Poly1305-IETF with random 24-byte nonces and 1 MiB chunks).
-- **Per-note, per-folder, and vault locks** with custom passwords supported. Unlocking a folder or vault does not unlock items that have their own password.
+- **Manual encryption and locking** via `libsodium-wrappers-sumo` (Argon2id `64 MiB`, `3` iterations + XChaCha20-Poly1305-IETF with random 24-byte nonces and 1 MiB authenticated chunks). No background or idle auto-lock timers run automatically.
+- **Vault Lock / Unlock and closeable master password page:** Tap **Lock** at the top of **AstralSync Home** to encrypt unlocked vault files on disk with a live progress bar. The master password page has a **Close** button (and Escape dismissal when not decrypting) and can be reopened anytime from Home, the File Explorer strip, or the command palette (**Open master password / Unlock vault**). Entering the password shows a live progress bar while decrypting vault-locked files.
+- **Per-note, per-folder, and vault locks** with custom passwords supported. Unlocking the vault or a folder does not unlock items that have their own password.
+- **Block-packed encrypted sync:** On initial upload, files `<= 7 MiB` are packed into `7-8 MiB` encrypted `ASPK` + `ASENC` blocks (raw binary, no base64 inflation) and files `> 7 MiB` (up to the configured limit) are split into `<= 7 MiB` encrypted segments with BLAKE2b-256 verification. Subsequent **Push** runs only encrypt and upload new or changed files (unchanged siblings in existing blocks stay referenced in-place; deletions only update the encrypted manifest; no-op pushes skip creating empty commits).
+- **Live progress bars** during Setup (key derivation only — Setup never uploads automatically), vault Lock/Unlock, and Push/Pull (including per-block upload progress).
+- **Responsive oversized-file warnings:** Files exceeding the configured limit are skipped without aborting Push, Lock, or Unlock, and listed with exact sizes in a word-wrapping warning box on Home (with **View all** and **Dismiss**) and a modal explaining what to do.
 - **In-place editing** inside Obsidian's regular editor. Locked notes and folders stay blocked from opening (Explorer, Quick Switcher, Search, links) until unlocked.
-- **Mandatory launch password for encrypted backups** (3 attempts, then a 1-minute persistent lockout). Unlocks sync keys only; items explicitly marked locked stay locked.
-- **Diff review and three-way merge** before applying remote changes, with automatic backups before overwrites, confirmations for deletions and large replacements, and conflict copies when edits overlap.
+- **Diff review and three-way merge** before applying remote changes, with automatic backups before overwrites, confirmations for deletions and large replacements, and conflict copies when edits overlap. Base snapshots for 3-way merge are stored only for Markdown (`.md`) files.
 - **GitHub sync** (manual **Push** / **Pull**, private repo, 30s cooldown, rate-limit handling, commit history limit defaulting to `7` commits, and restore from older commits).
 - **Google Drive sync** (`drive.file` scope with your own OAuth client, incremental `changes.list` polling roughly every 15s when primary, resumable uploads for files over 4 MiB, exponential backoff).
-- **Offline recovery** with `.asexport` archives and a standalone decrypt script (`scripts/offline-decrypt.mjs`) that does not require Obsidian.
+- **Offline recovery** with `.asexport` archives and a standalone decrypt script (`scripts/offline-decrypt.mjs`) that does not require Obsidian, including `--extract-pack` for `ASPK` sync blocks.
 
 ## Installation
 
@@ -45,8 +48,9 @@ To install manually from a GitHub release (or local build):
 
 1. On first load, the 3-step setup wizard opens automatically.
 2. Pick **GitHub**, **Google Drive**, or **Local only**.
-3. Choose **Use encrypted backup** (sets a master password asked on every launch for sync encryption) or **Not encrypted** (no launch password; you can still lock specific notes or folders locally).
-4. After setup, every launch shows **Edit**, **Pull**, and **Read-only** (Read-only blocks editing and sync).
+3. Choose **Use encrypted backup** (sets a master password) or **Not encrypted** (no launch password; you can still lock specific notes, folders, or the vault locally).
+4. Tap **Finish**. Setup shows a progress bar while deriving the master key verifier and **never uploads files automatically**. It opens **AstralSync Home** right away so you can tap **Push** or **Lock** manually when ready.
+5. On later launches, the closeable master password page (3 tries, then a 1-minute lockout) unlocks sync keys and decrypts vault-locked files with a live progress bar, followed by **Edit**, **Pull**, and **Read-only** mode selection if enabled.
 
 Full instructions for GitHub fine-grained tokens, GitHub App Device Flow, Google Drive OAuth, and recovery are in [docs/SETUP_GUIDE.md](docs/SETUP_GUIDE.md).
 
@@ -57,7 +61,7 @@ AstralSync sends network requests only when you configure and use sync:
 - **GitHub**: `https://api.github.com`, `https://github.com/login/device/code`, `https://github.com/login/oauth/access_token` (authentication, repo list, push/pull, commit history).
 - **Google Drive**: `https://accounts.google.com/o/oauth2/v2/auth`, `https://oauth2.googleapis.com/token`, `https://www.googleapis.com/drive/v3`, `https://www.googleapis.com/upload/drive/v3` (OAuth and `drive.file` storage).
 
-No data is sent anywhere else. Tokens are saved locally in Obsidian's plugin `data.json` and excluded from sync payloads.
+No data is sent anywhere else. GitHub tokens are stored via Obsidian's encrypted Keychain (`SecretStorage`) rather than plaintext in `data.json`, and Google Drive OAuth tokens are saved locally in plugin `data.json`; all credentials are excluded from sync payloads.
 
 Why the plugin uses two flagged browser/Obsidian APIs:
 
@@ -72,8 +76,11 @@ Requires Node.js and `libsodium-wrappers-sumo`:
 # Locked Markdown note or attachment
 node scripts/offline-decrypt.mjs path/to/note.md recovered.md
 
-# Remote sync blob or manifest (using astralsync.vault.json from your repo)
+# Remote single-file sync blob or manifest (using astralsync.vault.json from your repo)
 node scripts/offline-decrypt.mjs obj/<id>.asb recovered.bin --vault-header astralsync.vault.json
+
+# Remote ASPK multi-file pack block (extracts all packed files preserving paths)
+node scripts/offline-decrypt.mjs obj/<id>.asb --extract-pack ./recovered-files --vault-header astralsync.vault.json
 
 # Export archive (.asexport)
 node scripts/offline-decrypt.mjs backup.asexport --extract-export ./recovered-vault
@@ -81,16 +88,17 @@ node scripts/offline-decrypt.mjs backup.asexport --extract-export ./recovered-va
 
 ## Limitations
 
-- **Recommended for general notes and journals only.** Large files/attachments (over 15 MiB) and large databases are not practical to encrypt in Obsidian mobile WebView.
+- **Default 15 MiB per-file limit on mobile (Android/iOS).** Obsidian plugins buffer entire files in WebView memory. You can raise **Max file size for encryption (MiB)** (`1-200 MiB`) in Settings on Desktop, but raising it on mobile or low-RAM devices risks crashing Obsidian. Files above the limit are skipped with a warning and are never silently uploaded unencrypted.
+- **Manual locking only.** No background or idle auto-lock timers run. Tap **Lock** on Home before leaving your device unattended if you want files encrypted on disk.
 - **Forgotten passwords cannot be recovered.**
 - **Local file and folder names are not encrypted on disk** so Obsidian links and backlinks keep working. Use neutral names for sensitive notes and folders. (Remote filenames in GitHub/Drive are replaced with random IDs when encrypted backup is enabled.)
-- **Encrypted binary attachments (images, PDFs)** stay unreadable to Obsidian's built-in viewer while locked on disk; use **Remove lock** or `scripts/offline-decrypt.mjs` to open them.
+- **Encrypted binary attachments (images, PDFs)** stay unreadable to Obsidian's built-in viewer while locked on disk; use **Unlock**, **Remove lock**, or `scripts/offline-decrypt.mjs` to open them.
 - **Other plugins, File Recovery, search caches, and OS backups** may retain copies of unlocked text. In-place editing intercepts `Vault.read`/`cachedRead`/`modify`/`process` for Markdown files, so other installed plugins reading an unlocked note can see plaintext.
 - **No biometrics on Android/iOS** in this version because community plugins cannot enforce biometric-only fallback inside Capacitor WebView.
 - **No Proton Drive** in this version.
 - **Do not run another sync tool** (Obsidian Sync, iCloud, Dropbox, Syncthing, Git) on the same vault.
 - **GitHub history trimming is not secure erasure.** Remote caches or garbage collection may keep old objects temporarily.
-- **Local boot lock is not protection against root/ADB/DevTools.** Only disk encryption of locked notes/folders protects data if someone controls the device.
+- **Local master password gate is not protection against root/ADB/DevTools.** Only disk encryption of locked files protects data if someone controls the device.
 
 ## Development
 
