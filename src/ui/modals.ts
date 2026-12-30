@@ -796,88 +796,54 @@ export class SkippedFilesModal extends Modal {
   }
 }
 
-export class SaveExportModal extends Modal {
-  private readonly fileName: string;
+export class ExportDoneModal extends Modal {
+  private readonly exportPath: string;
   private readonly sizeMiB: string;
   private readonly fileCount: number;
-  private readonly onSaveAs: () => Promise<boolean>;
-  private readonly onKeepTemp: () => Promise<void>;
-  private readonly onDiscardTemp: () => Promise<void>;
-  private settled = false;
+  private readonly includesConfig: boolean;
 
   constructor(
     app: App,
     opts: {
-      fileName: string;
+      exportPath: string;
       sizeMiB: string;
       fileCount: number;
-      onSaveAs: () => Promise<boolean>;
-      onKeepTemp: () => Promise<void>;
-      onDiscardTemp: () => Promise<void>;
+      includesConfig: boolean;
     },
   ) {
     super(app);
-    this.fileName = opts.fileName;
+    this.exportPath = opts.exportPath;
     this.sizeMiB = opts.sizeMiB;
     this.fileCount = opts.fileCount;
-    this.onSaveAs = opts.onSaveAs;
-    this.onKeepTemp = opts.onKeepTemp;
-    this.onDiscardTemp = opts.onDiscardTemp;
+    this.includesConfig = opts.includesConfig;
   }
 
   override onOpen(): void {
     makeKeyboardSafeModal(this);
     const { contentEl } = this;
     contentEl.empty();
-    contentEl.createEl("h2", { text: "Export ready" });
+    contentEl.createEl("h2", { text: "Export saved" });
     contentEl.createEl("p", {
-      text: `${this.fileName} (${this.fileCount} files, ${this.sizeMiB} MiB) is encrypted and held temporarily. Choose where to save it; the temporary copy is deleted after saving.`,
+      text: `Saved ${this.fileCount} file(s) (${this.sizeMiB} MiB)${this.includesConfig ? ", including Obsidian settings, themes, snippets, and other plugins (excluding AstralSync data/tokens, workspace layout, caches, and vault paths)." : "."}`,
     });
+
+    const pathBox = contentEl.createDiv({ cls: "astralsync-warning-banner astralsync-error-box" });
+    pathBox.setText(this.exportPath);
 
     const row = contentEl.createDiv({ cls: "astralsync-button-row" });
-    const saveBtn = row.createEl("button", { text: "Save file", cls: "mod-cta" });
-    saveBtn.addEventListener("click", () => {
-      void (async () => {
-        saveBtn.disabled = true;
-        try {
-          const saved = await this.onSaveAs();
-          if (saved) {
-            this.settled = true;
-            this.close();
-          } else {
-            saveBtn.disabled = false;
-          }
-        } catch (err) {
-          saveBtn.disabled = false;
-          new Notice(`Save failed: ${err instanceof Error ? err.message : String(err)}`, 7000);
-        }
-      })();
+    const copyBtn = row.createEl("button", { text: "Copy path" });
+    copyBtn.addEventListener("click", () => {
+      void navigator.clipboard?.writeText(this.exportPath).then(
+        () => new Notice("Path copied."),
+        () => new Notice(this.exportPath, 7000),
+      );
     });
-
-    const keepBtn = row.createEl("button", { text: "Keep in plugin exports" });
-    keepBtn.addEventListener("click", () => {
-      void (async () => {
-        this.settled = true;
-        await this.onKeepTemp();
-        this.close();
-      })();
-    });
-
-    const discardBtn = row.createEl("button", { text: "Discard" });
-    discardBtn.addEventListener("click", () => {
-      void (async () => {
-        this.settled = true;
-        await this.onDiscardTemp();
-        this.close();
-      })();
-    });
+    const closeBtn = row.createEl("button", { text: "Close", cls: "mod-cta" });
+    closeBtn.addEventListener("click", () => this.close());
   }
 
   override onClose(): void {
     this.contentEl.empty();
-    if (!this.settled) {
-      void this.onDiscardTemp();
-    }
   }
 }
 
