@@ -5,7 +5,6 @@ import {
   TFolder,
   WorkspaceLeaf,
   requestUrl,
-  type MarkdownView,
   type OpenViewState,
 } from "obsidian";
 import {
@@ -14,6 +13,7 @@ import {
   DEFAULT_KDF_MEM_LIMIT,
   DEFAULT_KDF_OPS_LIMIT,
   DEFAULT_KEEP_LAST_COMMITS,
+  MAX_SAFE_ENCRYPT_BYTES,
   type DiffAction,
   type DiffRow,
   type HttpClient,
@@ -23,7 +23,7 @@ import {
   type SyncManifest,
   type SyncStatus,
 } from "./types";
-import { bytesEqual, normalizeVaultPath, utf8Decode } from "./crypto/encoding";
+import { bytesEqual, isMarkdownPath, normalizeVaultPath, utf8Decode } from "./crypto/encoding";
 import { createBootGateHeader, randomUuid, zeroBytes } from "./crypto/envelope";
 import { createEncryptedExportArchive } from "./crypto/export-archive";
 import {
@@ -58,6 +58,50 @@ import {
   AstralDashboardView,
 } from "./ui/dashboard-view";
 import { AstralSyncSettingTab } from "./ui/settings";
+
+function createGuardedOpenFile(
+  orig: (file: TFile, openState?: OpenViewState) => Promise<void>,
+  deps: {
+    isBootLocked: () => boolean;
+    findLockedBlockingScope: (path: string) => LockScopeRecord | null;
+    isUnlockInFlight: () => boolean;
+    setUnlockInFlight: (val: boolean) => void;
+    unlockScopeAndRefresh: (scope: LockScopeRecord) => Promise<boolean>;
+  },
+): (this: WorkspaceLeaf, file: TFile, openState?: OpenViewState) => Promise<void> {
+  return function guardedOpenFile(
+    this: WorkspaceLeaf,
+    file: TFile,
+    openState?: OpenViewState,
+  ): Promise<void> {
+    if (deps.isBootLocked()) {
+      return Promise.resolve();
+    }
+    if (file && file.path) {
+      const blockingScope = deps.findLockedBlockingScope(file.path);
+      if (blockingScope) {
+        if (!deps.isUnlockInFlight()) {
+          deps.setUnlockInFlight(true);
+          const leafRef = this;
+          void deps.unlockScopeAndRefresh(blockingScope).then((ok) => {
+            deps.setUnlockInFlight(false);
+            if (ok) {
+              if (!isMarkdownPath(file.path)) {
+                new Notice(
+                  "Attachment unlocked in memory. Use Remove lock (or offline-decrypt) to view images/PDFs in Obsidian.",
+                  6000,
+                );
+              }
+              void orig.call(leafRef, file, openState);
+            }
+          });
+        }
+        return Promise.resolve();
+      }
+    }
+    return orig.call(this, file, openState);
+  };
+}
 
 function createDefaultState(deviceId: string): PersistedPluginState {
   return {
@@ -151,7 +195,7 @@ export default class AstralSyncPlugin extends Plugin {
 
   override async onload(): Promise<void> {
     await this.loadPluginState();
-    this.storage = new ObsidianVaultStorage(this.app);
+    this.storage = new ObsidianVaultStorage(this.app, this.getConfigDir());
     this.httpClient = createObsidianHttpClient(requestUrl);
     this.lockManager = new LockManager(this.state.locks, {
       deletedScopeIds: this.state.deletedScopeIds,
@@ -194,6 +238,7 @@ export default class AstralSyncPlugin extends Plugin {
       },
       persistState: () => this.savePluginState(),
       onStatusChange: (status, msg) => this.updateStatusBar(status, msg),
+      getConfigDir: () => this.getConfigDir(),
     });
 
     this.rebuildProviders();
@@ -243,26 +288,47 @@ export default class AstralSyncPlugin extends Plugin {
 
     // Enforce Read-only preview mode AND prompt unlock when opening locked notes!
     this.registerEvent(
-      this.app.workspace.on("file-open", async (file) => {
+      this.app.workspace.on("file-open", (file) => {
         if (!file || !(file instanceof TFile)) return;
         this.lastActiveFilePath = file.path;
-        if (this.syncEngine.getStartupMode() === "read-only") {
-          await this.enforceReadOnlyViews();
-        }
-        const bytes = await this.storage.readBytes(file.path);
-        const det = detectLockStateFromBytes(file.path, bytes);
-        if (det.lockState === "locked" && det.scopeId && !this.lockManager.isScopeUnlocked(det.scopeId)) {
-          if (this.unlockPromptInFlight) return;
-          this.unlockPromptInFlight = true;
+        void (async () => {
           try {
-            const ok = await this.promptUnlockFile(file.path);
-            if (ok) {
-              await this.reloadOpenViewsForPath(file.path);
+            if (this.syncEngine.getStartupMode() === "read-only") {
+              await this.enforceReadOnlyViews();
             }
-          } finally {
-            this.unlockPromptInFlight = false;
+            if (file.stat.size > MAX_SAFE_ENCRYPT_BYTES) {
+              return;
+            }
+            const bytes = await this.storage.readBytes(file.path);
+            const det = detectLockStateFromBytes(file.path, bytes);
+            if (
+              det.lockState === "locked" &&
+              det.scopeId &&
+              !this.lockManager.isScopeUnlocked(det.scopeId)
+            ) {
+              if (this.unlockPromptInFlight) return;
+              this.unlockPromptInFlight = true;
+              try {
+                const ok = await this.promptUnlockFile(file.path);
+                if (ok) {
+                  if (!isMarkdownPath(file.path)) {
+                    new Notice(
+                      "Attachment unlocked in memory. Use Remove lock (or offline-decrypt) to view images/PDFs in Obsidian.",
+                      6000,
+                    );
+                  }
+                  await this.reloadOpenViewsForPath(file.path);
+                }
+              } finally {
+                this.unlockPromptInFlight = false;
+              }
+            }
+          } catch (err) {
+            new Notice(
+              `Could not check lock state for "${file.path}": ${err instanceof Error ? err.message : String(err)}`,
+            );
           }
-        }
+        })();
       }),
     );
 
@@ -276,16 +342,18 @@ export default class AstralSyncPlugin extends Plugin {
     );
 
     // Idle auto-lock check every 30s
-    this.idleTimerId = window.setInterval(async () => {
-      const locked = this.lockManager.checkIdleLock(
-        this.state.settings.idleLockMinutes,
-      );
-      if (locked) {
-        this.sessionMainPassword = "";
-        await this.markSessionLockState(false);
-        this.refreshLockedViews();
-        new Notice("AstralSync auto-locked after idle timeout.");
-      }
+    this.idleTimerId = window.setInterval(() => {
+      void (async () => {
+        const locked = this.lockManager.checkIdleLock(
+          this.state.settings.idleLockMinutes,
+        );
+        if (locked) {
+          this.sessionMainPassword = "";
+          await this.markSessionLockState(false);
+          this.refreshLockedViews();
+          new Notice("AstralSync auto-locked after idle timeout.");
+        }
+      })();
     }, 30_000);
     this.registerInterval(this.idleTimerId);
 
@@ -548,11 +616,12 @@ export default class AstralSyncPlugin extends Plugin {
     if (!isRO) return;
     const leaves = this.app.workspace.getLeavesOfType("markdown");
     for (const leaf of leaves) {
-      const state = leaf.getViewState();
-      if (state.state && (state.state as { mode?: string }).mode !== "preview") {
+      const viewState = leaf.getViewState();
+      const inner = viewState.state;
+      if (inner && (inner as { mode?: string }).mode !== "preview") {
         await leaf.setViewState({
-          ...state,
-          state: { ...(state.state as Record<string, unknown>), mode: "preview" },
+          ...viewState,
+          state: { ...inner, mode: "preview" },
         });
       }
     }
@@ -651,13 +720,16 @@ export default class AstralSyncPlugin extends Plugin {
     }
   }
 
+  getConfigDir(): string {
+    return this.app.vault.configDir;
+  }
+
   async openDashboard(): Promise<void> {
     // Always close Settings modal first so the dashboard actually comes to the front on mobile!
     this.closeSettingsIfOpen();
     await new Promise((r) => window.setTimeout(r, 30));
     const existing = this.app.workspace.getLeavesOfType(ASTRAL_DASHBOARD_VIEW_TYPE);
     if (existing.length > 0) {
-      this.app.workspace.revealLeaf(existing[0]);
       this.app.workspace.setActiveLeaf(existing[0], { focus: true });
       if (existing[0].view instanceof AstralDashboardView) {
         await existing[0].view.refresh();
@@ -669,7 +741,6 @@ export default class AstralSyncPlugin extends Plugin {
       type: ASTRAL_DASHBOARD_VIEW_TYPE,
       active: true,
     });
-    this.app.workspace.revealLeaf(leaf);
     this.app.workspace.setActiveLeaf(leaf, { focus: true });
   }
 
@@ -695,9 +766,10 @@ export default class AstralSyncPlugin extends Plugin {
 
   listVaultFolders(): string[] {
     const out: string[] = [];
+    const cfg = this.getConfigDir();
     for (const item of this.app.vault.getAllLoadedFiles()) {
       if (item instanceof TFolder && item.path && item.path !== "/") {
-        if (!item.path.startsWith(".obsidian") && !item.path.startsWith(".trash")) {
+        if (!shouldIgnoreVaultPath(item.path, cfg)) {
           out.push(item.path);
         }
       }
@@ -714,8 +786,7 @@ export default class AstralSyncPlugin extends Plugin {
   private async reloadOpenViewsForPath(targetPath?: string): Promise<void> {
     const leaves = this.app.workspace.getLeavesOfType("markdown");
     for (const leaf of leaves) {
-      const view = leaf.view as MarkdownView;
-      const fp = view.file?.path;
+      const fp = (leaf.view as { file?: TFile }).file?.path;
       if (!fp) continue;
       if (!targetPath || fp === targetPath || fp.startsWith(`${targetPath}/`)) {
         const anyLeaf = leaf as unknown as { rebuildView?: () => Promise<void> };
@@ -739,30 +810,15 @@ export default class AstralSyncPlugin extends Plugin {
     };
     const orig = proto.openFile;
     this.origOpenFile = orig;
-    const plugin = this;
-    proto.openFile = function (this: WorkspaceLeaf, file: TFile, openState?: OpenViewState): Promise<void> {
-      if (plugin.bootGate?.isLocked()) {
-        return Promise.resolve();
-      }
-      if (file && file.path) {
-        const blockingScope = plugin.lockManager.findLockedBlockingScope(file.path);
-        if (blockingScope) {
-          // Block opening from File Explorer, Quick Switcher, Search, Links, or Bookmarks until unlocked.
-          if (!plugin.unlockPromptInFlight) {
-            plugin.unlockPromptInFlight = true;
-            const leafRef = this;
-            void plugin.unlockScopeAndRefresh(blockingScope).then((ok) => {
-              plugin.unlockPromptInFlight = false;
-              if (ok) {
-                void orig.call(leafRef, file, openState);
-              }
-            });
-          }
-          return Promise.resolve();
-        }
-      }
-      return orig.call(this, file, openState);
-    };
+    proto.openFile = createGuardedOpenFile(orig, {
+      isBootLocked: () => Boolean(this.bootGate?.isLocked()),
+      findLockedBlockingScope: (p) => this.lockManager.findLockedBlockingScope(p),
+      isUnlockInFlight: () => this.unlockPromptInFlight,
+      setUnlockInFlight: (val) => {
+        this.unlockPromptInFlight = val;
+      },
+      unlockScopeAndRefresh: (scope) => this.unlockScopeAndRefresh(scope),
+    });
   }
 
   private uninstallOpenFileGuard(): void {
@@ -775,27 +831,23 @@ export default class AstralSyncPlugin extends Plugin {
   }
 
   private detachOpenViewsForScope(scope: LockScopeRecord): void {
-    const leaves = this.app.workspace.getLeavesOfType("markdown");
-    for (const leaf of leaves) {
-      const view = leaf.view as MarkdownView;
-      const fp = view.file?.path;
-      if (!fp) continue;
+    this.app.workspace.iterateAllLeaves((leaf) => {
+      const fp = (leaf.view as { file?: TFile }).file?.path;
+      if (!fp) return;
       if (isPathWithinScope(fp, scope)) {
         leaf.detach();
       }
-    }
+    });
   }
 
   private detachAllLockedMarkdownViews(): void {
-    const leaves = this.app.workspace.getLeavesOfType("markdown");
-    for (const leaf of leaves) {
-      const view = leaf.view as MarkdownView;
-      const fp = view.file?.path;
-      if (!fp) continue;
+    this.app.workspace.iterateAllLeaves((leaf) => {
+      const fp = (leaf.view as { file?: TFile }).file?.path;
+      if (!fp) return;
       if (this.lockManager.findLockedBlockingScope(fp)) {
         leaf.detach();
       }
-    }
+    });
   }
 
   private async unlockScopeAndRefresh(scope: LockScopeRecord): Promise<boolean> {
@@ -852,9 +904,10 @@ export default class AstralSyncPlugin extends Plugin {
     });
     if (!confirmed) return;
     const allFiles = await this.storage.listVaultFiles();
+    const cfg = this.getConfigDir();
     const matchingEncrypted: string[] = [];
     for (const filePath of allFiles) {
-      if (shouldIgnoreVaultPath(filePath)) continue;
+      if (shouldIgnoreVaultPath(filePath, cfg)) continue;
       const raw = await this.storage.readBytes(filePath);
       const det = detectLockStateFromBytes(filePath, raw);
       if (det.lockState === "locked" && det.scopeId === scopeId) {
@@ -870,7 +923,7 @@ export default class AstralSyncPlugin extends Plugin {
     let count = 0;
     for (const filePath of matchingEncrypted) {
       const raw = await this.storage.readBytes(filePath);
-      await this.storage.backupFile(filePath, "pre-unlock-remove");
+      await this.storage.backupFile(filePath, "pre-unlock-remove", raw);
       const dec = await this.lockManager.decryptFileBytesInMemory(filePath, raw);
       try {
         await this.storage.writeBytes(filePath, dec.plaintext);
@@ -915,7 +968,9 @@ export default class AstralSyncPlugin extends Plugin {
         if (active) {
           await this.lockTarget("note", active);
         } else {
-          const files = (await this.storage.listVaultFiles()).filter((f) => !shouldIgnoreVaultPath(f));
+          const files = (await this.storage.listVaultFiles()).filter(
+            (f) => !shouldIgnoreVaultPath(f, this.getConfigDir()),
+          );
           this.openNotePickerForLock(files);
         }
       },
@@ -1186,12 +1241,24 @@ export default class AstralSyncPlugin extends Plugin {
     this.state.sessionDirtyWriteInProgress = true;
     await this.savePluginState();
     const allFiles = await this.storage.listVaultFiles();
+    const cfg = this.getConfigDir();
     let encryptedCount = 0;
+    const skippedLarge: string[] = [];
+    const failedFiles: string[] = [];
     try {
       for (const filePath of allFiles) {
-        if (shouldIgnoreVaultPath(filePath)) continue;
+        if (shouldIgnoreVaultPath(filePath, cfg)) continue;
         if (!isPathWithinScope(filePath, scope)) continue;
+        const abstract = this.app.vault.getAbstractFileByPath(filePath);
+        if (abstract instanceof TFile && abstract.stat.size > MAX_SAFE_ENCRYPT_BYTES) {
+          skippedLarge.push(filePath);
+          continue;
+        }
         const raw = await this.storage.readBytes(filePath);
+        if (raw.byteLength > MAX_SAFE_ENCRYPT_BYTES) {
+          skippedLarge.push(filePath);
+          continue;
+        }
         const det = detectLockStateFromBytes(filePath, raw);
         if (det.lockState === "locked" && det.scopeId !== scope.scopeId) {
           continue;
@@ -1199,23 +1266,29 @@ export default class AstralSyncPlugin extends Plugin {
         if (!this.lockManager.shouldFileInheritScope(filePath, scope.scopeId)) {
           continue;
         }
-        await this.storage.backupFile(filePath, "pre-lock");
-        const encrypted = await this.lockManager.encryptFileBytesForScope(
-          filePath,
-          raw,
-          scope.scopeId,
-        );
-        // Safety self-check: verify ciphertext decrypts back identically before overwriting disk!
-        const check = await this.lockManager.decryptFileBytesInMemory(filePath, encrypted);
         try {
-          if (!bytesEqual(check.plaintext, raw)) {
-            throw new Error(`Encryption self-check failed for "${filePath}". Original file untouched.`);
+          await this.storage.backupFile(filePath, "pre-lock", raw);
+          const encrypted = await this.lockManager.encryptFileBytesForScope(
+            filePath,
+            raw,
+            scope.scopeId,
+          );
+          // Safety self-check: verify ciphertext decrypts back identically before overwriting disk!
+          const check = await this.lockManager.decryptFileBytesInMemory(filePath, encrypted);
+          try {
+            if (!bytesEqual(check.plaintext, raw)) {
+              throw new Error(`Encryption self-check failed for "${filePath}". Original file untouched.`);
+            }
+          } finally {
+            zeroBytes(check.plaintext);
           }
-        } finally {
-          zeroBytes(check.plaintext);
+          await this.storage.writeBytes(filePath, encrypted);
+          encryptedCount++;
+        } catch (err) {
+          failedFiles.push(
+            `${filePath} (${err instanceof Error ? err.message : String(err)})`,
+          );
         }
-        await this.storage.writeBytes(filePath, encrypted);
-        encryptedCount++;
       }
     } finally {
       this.state.sessionDirtyWriteInProgress = false;
@@ -1227,7 +1300,14 @@ export default class AstralSyncPlugin extends Plugin {
     await this.savePluginState();
     this.refreshLockedViews();
     this.updateStatusBar(this.syncEngine.getStatus());
-    new Notice(`Locked ${encryptedCount} file(s) under ${label}.`);
+    const notes: string[] = [`Locked ${encryptedCount} file(s) under ${label}.`];
+    if (skippedLarge.length > 0) {
+      notes.push(`Skipped ${skippedLarge.length} file(s) over 15 MiB (kept unencrypted).`);
+    }
+    if (failedFiles.length > 0) {
+      notes.push(`Failed ${failedFiles.length}: ${failedFiles[0]}`);
+    }
+    new Notice(notes.join(" "), skippedLarge.length > 0 || failedFiles.length > 0 ? 8000 : 4000);
   }
 
   async promptUnlockFile(logicalPath: string): Promise<boolean> {
@@ -1467,8 +1547,9 @@ export default class AstralSyncPlugin extends Plugin {
       confirmMode: true,
     });
     if (!pw) return;
+    const cfg = this.getConfigDir();
     const paths = (await this.storage.listVaultFiles()).filter(
-      (p) => !shouldIgnoreVaultPath(p),
+      (p) => !shouldIgnoreVaultPath(p, cfg),
     );
     const files = [];
     for (const p of paths) {
@@ -1487,7 +1568,7 @@ export default class AstralSyncPlugin extends Plugin {
       this.state.settings.kdf.memLimit,
     );
     const stamp = new Date().toISOString().replace(/[:.]/g, "-");
-    const exportPath = `.obsidian/plugins/astralsync/exports/astralsync-${stamp}.asexport`;
+    const exportPath = `${cfg}/plugins/astralsync/exports/astralsync-${stamp}.asexport`;
     await this.storage.writeBytes(exportPath, archive);
     new Notice(`Backup saved to ${exportPath} (${files.length} files).`, 7000);
   }

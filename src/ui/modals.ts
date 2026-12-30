@@ -338,9 +338,11 @@ export class DiffTableModal extends Modal {
         text: "Push reviewed state",
         cls: "mod-cta",
       });
-      pushBtn.addEventListener("click", async () => {
-        await this.deps.onPushAfterReview?.();
-        this.close();
+      pushBtn.addEventListener("click", () => {
+        void (async () => {
+          await this.deps.onPushAfterReview?.();
+          this.close();
+        })();
       });
     }
   }
@@ -351,9 +353,11 @@ export class DiffTableModal extends Modal {
 
     if (lockedAndNotUnlocked) {
       const unlockBtn = container.createEl("button", { text: "Unlock" });
-      unlockBtn.addEventListener("click", async () => {
-        const ok = await this.deps.onUnlockForRow(row);
-        if (ok) this.renderRows();
+      unlockBtn.addEventListener("click", () => {
+        void (async () => {
+          const ok = await this.deps.onUnlockForRow(row);
+          if (ok) this.renderRows();
+        })();
       });
     }
 
@@ -368,13 +372,15 @@ export class DiffTableModal extends Modal {
     for (const action of row.availableActions) {
       if (action === "view-diff" && lockedAndNotUnlocked) continue;
       const btn = container.createEl("button", { text: labelMap[action] });
-      btn.addEventListener("click", async () => {
-        if (action === "view-diff") {
-          await this.deps.onViewDiff(row);
-        } else {
-          await this.deps.onAction(row, action);
-          this.renderRows();
-        }
+      btn.addEventListener("click", () => {
+        void (async () => {
+          if (action === "view-diff") {
+            await this.deps.onViewDiff(row);
+          } else {
+            await this.deps.onAction(row, action);
+            this.renderRows();
+          }
+        })();
       });
     }
   }
@@ -416,8 +422,9 @@ export class DiffTableModal extends Modal {
     }
 
     const cards = this.rowsContainer.createDiv({
-      cls: "astralsync-diff-cards",
-      attr: Platform.isMobile ? { style: "display:flex;" } : undefined,
+      cls: Platform.isMobile
+        ? "astralsync-diff-cards astralsync-diff-cards-mobile"
+        : "astralsync-diff-cards",
     });
     for (const row of filtered) {
       const lockedRedacted =
@@ -425,14 +432,14 @@ export class DiffTableModal extends Modal {
       const card = cards.createDiv({ cls: "astralsync-diff-card" });
       card.createEl("strong", { text: lockedRedacted ? `[Locked] ${row.itemName}` : row.itemName });
       const meta = card.createDiv({ cls: "astralsync-diff-card-meta" });
-      meta.createEl("span", { text: `Change: ${row.changeType}` });
-      meta.createEl("span", { text: `Folder: ${row.folder}` });
+      meta.createSpan({ text: `Change: ${row.changeType}` });
+      meta.createSpan({ text: `Folder: ${row.folder}` });
       if (!lockedRedacted) {
-        meta.createEl("span", { text: `Local: ${row.localStatus}` });
-        meta.createEl("span", { text: `Remote: ${row.remoteStatus}` });
+        meta.createSpan({ text: `Local: ${row.localStatus}` });
+        meta.createSpan({ text: `Remote: ${row.remoteStatus}` });
       }
-      meta.createEl("span", { text: `By: ${row.syncedBy}` });
-      meta.createEl("span", { text: `At: ${row.syncedAt}` });
+      meta.createSpan({ text: `By: ${row.syncedBy}` });
+      meta.createSpan({ text: `At: ${row.syncedAt}` });
       const actWrap = card.createDiv({ cls: "astralsync-diff-actions" });
       this.renderActionButtons(actWrap, row);
     }
@@ -586,29 +593,31 @@ export class GitHubDeviceLoginModal extends Modal {
             pollStateEl.setText("Code expired. Try again.");
             return;
           }
-          this.pollTimer = window.setTimeout(async () => {
-            if (this.cancelled) return;
-            try {
-              const res = await pollGitHubDeviceToken(this.http, this.clientId, flow.deviceCode);
+          this.pollTimer = window.setTimeout(() => {
+            void (async () => {
               if (this.cancelled) return;
-              if (res.status === "pending") {
-                schedulePoll();
-              } else if (res.status === "slow_down") {
-                intervalMs = Math.max(intervalMs + 5000, res.interval * 1000);
-                schedulePoll();
-              } else {
-                await this.onAuthorized({
-                  accessToken: res.accessToken,
-                  refreshToken: res.refreshToken,
-                  expiresAt: res.expiresAt,
-                });
-                this.close();
+              try {
+                const res = await pollGitHubDeviceToken(this.http, this.clientId, flow.deviceCode);
+                if (this.cancelled) return;
+                if (res.status === "pending") {
+                  schedulePoll();
+                } else if (res.status === "slow_down") {
+                  intervalMs = Math.max(intervalMs + 5000, res.interval * 1000);
+                  schedulePoll();
+                } else {
+                  await this.onAuthorized({
+                    accessToken: res.accessToken,
+                    refreshToken: res.refreshToken,
+                    expiresAt: res.expiresAt,
+                  });
+                  this.close();
+                }
+              } catch (err) {
+                pollStateEl.setText(
+                  `Failed: ${err instanceof Error ? err.message : String(err)}`,
+                );
               }
-            } catch (err) {
-              pollStateEl.setText(
-                `Failed: ${err instanceof Error ? err.message : String(err)}`,
-              );
-            }
+            })();
           }, intervalMs);
         };
         schedulePoll();
@@ -889,21 +898,23 @@ export class SetupWizardModal extends Modal {
           attachFocusScroll(tokIn);
           tokIn.addEventListener("input", () => (this.gh.token = tokIn.value.trim()));
           const connBtn = box.createEl("button", { text: "Load my repos" });
-          connBtn.addEventListener("click", async () => {
-            if (!this.gh.token) {
-              new Notice("Paste your token first.");
-              return;
-            }
-            connBtn.disabled = true;
-            try {
-              await this.connectAndLoadGitHubRepos();
-              new Notice(`Connected as @${this.gh.connectedUser}.`);
-              this.renderStep();
-            } catch (err) {
-              new Notice(`Error: ${err instanceof Error ? err.message : String(err)}`);
-            } finally {
-              connBtn.disabled = false;
-            }
+          connBtn.addEventListener("click", () => {
+            void (async () => {
+              if (!this.gh.token) {
+                new Notice("Paste your token first.");
+                return;
+              }
+              connBtn.disabled = true;
+              try {
+                await this.connectAndLoadGitHubRepos();
+                new Notice(`Connected as @${this.gh.connectedUser}.`);
+                this.renderStep();
+              } catch (err) {
+                new Notice(`Error: ${err instanceof Error ? err.message : String(err)}`);
+              } finally {
+                connBtn.disabled = false;
+              }
+            })();
           });
         } else {
           const cidIn = box.createEl("input", {
@@ -971,17 +982,19 @@ export class SetupWizardModal extends Modal {
           attachFocusScroll(newRepoIn);
           newRepoIn.addEventListener("input", () => (this.newRepoName = newRepoIn.value.trim()));
           const createBtn = newRepoRow.createEl("button", { text: "Create repo" });
-          createBtn.addEventListener("click", async () => {
-            createBtn.disabled = true;
-            try {
-              await this.createGitHubRepo(this.newRepoName || "astralsync-vault");
-              new Notice(`Created ${this.gh.owner}/${this.gh.repo}.`);
-              this.renderStep();
-            } catch (err) {
-              new Notice(`Create failed: ${err instanceof Error ? err.message : String(err)}`);
-            } finally {
-              createBtn.disabled = false;
-            }
+          createBtn.addEventListener("click", () => {
+            void (async () => {
+              createBtn.disabled = true;
+              try {
+                await this.createGitHubRepo(this.newRepoName || "astralsync-vault");
+                new Notice(`Created ${this.gh.owner}/${this.gh.repo}.`);
+                this.renderStep();
+              } catch (err) {
+                new Notice(`Create failed: ${err instanceof Error ? err.message : String(err)}`);
+              } finally {
+                createBtn.disabled = false;
+              }
+            })();
           });
         }
       } else if (this.provider === "gdrive") {
@@ -999,39 +1012,39 @@ export class SetupWizardModal extends Modal {
       const guideBtn = nav.createEl("button", { text: "Setup guide" });
       guideBtn.addEventListener("click", () => new GuideModal(this.app).open());
       const nextBtn = nav.createEl("button", { text: "Next", cls: "mod-cta" });
-      nextBtn.addEventListener("click", async () => {
-        if (this.provider === "github") {
-          if (!this.gh.token) {
-            new Notice("Paste your token or sign in (or choose Local only).");
-            return;
-          }
-          nextBtn.disabled = true;
-          try {
-            if (!this.gh.owner) await this.connectAndLoadGitHubRepos();
-            if (!this.gh.repo) {
-              new Notice("Pick an existing private repo or tap Create repo.");
+      nextBtn.addEventListener("click", () => {
+        void (async () => {
+          if (this.provider === "github") {
+            if (!this.gh.token) {
+              new Notice("Paste your token or sign in (or choose Local only).");
               return;
             }
-            const tempGh = new GitHubSyncProvider(() => ({
-              ...this.gh,
-              refreshToken: this.gh.refreshToken ?? "",
-              tokenExpiresAt: this.gh.tokenExpiresAt ?? 0,
-              connectedUser: this.gh.connectedUser ?? "",
-              dedicatedRepoConfirmed: false,
-              keepLastNCommitsEnabled: true,
-              keepLastNCommits: this.keepLastNCommits,
-              cooldownSeconds: 30,
-            }), this.deps.http);
-            this.remoteExists = Boolean(await tempGh.readVaultHeader());
-          } catch {
-            // Empty or brand new repo is valid!
-            this.remoteExists = false;
-          } finally {
-            nextBtn.disabled = false;
+            nextBtn.disabled = true;
+            try {
+              if (!this.gh.owner) await this.connectAndLoadGitHubRepos();
+              if (!this.gh.repo) {
+                new Notice("Pick an existing private repo or tap Create repo.");
+                return;
+              }
+              const tempGh = new GitHubSyncProvider(() => ({
+                ...this.gh,
+                refreshToken: this.gh.refreshToken ?? "",
+                tokenExpiresAt: this.gh.tokenExpiresAt ?? 0,
+                connectedUser: this.gh.connectedUser ?? "",
+                keepLastNCommits: this.keepLastNCommits,
+                cooldownSeconds: 30,
+              }), this.deps.http);
+              this.remoteExists = Boolean(await tempGh.readVaultHeader());
+            } catch {
+              // Empty or brand new repo is valid!
+              this.remoteExists = false;
+            } finally {
+              nextBtn.disabled = false;
+            }
           }
-        }
-        this.step = 2;
-        this.renderStep();
+          this.step = 2;
+          this.renderStep();
+        })();
       });
       return;
     }
@@ -1143,26 +1156,28 @@ export class SetupWizardModal extends Modal {
       this.renderStep();
     });
     const finishBtn = nav.createEl("button", { text: "Finish", cls: "mod-cta" });
-    finishBtn.addEventListener("click", async () => {
-      finishBtn.disabled = true;
-      try {
-        await this.deps.onFinish({
-          provider: this.provider,
-          deviceName: this.deviceName,
-          github: this.gh,
-          gdriveClientId: this.gdriveClientId,
-          encryptedBackup: this.encryptedBackup,
-          mainPassword: this.mainPassword,
-          useSamePasswordForLocks: this.useSamePasswordForLocks,
-          keepLastNCommits: this.keepLastNCommits,
-          remoteExists: this.remoteExists,
-        });
-        this.mainPassword = "";
-        this.close();
-      } catch (err) {
-        finishBtn.disabled = false;
-        new Notice(`Setup failed: ${err instanceof Error ? err.message : String(err)}`, 8000);
-      }
+    finishBtn.addEventListener("click", () => {
+      void (async () => {
+        finishBtn.disabled = true;
+        try {
+          await this.deps.onFinish({
+            provider: this.provider,
+            deviceName: this.deviceName,
+            github: this.gh,
+            gdriveClientId: this.gdriveClientId,
+            encryptedBackup: this.encryptedBackup,
+            mainPassword: this.mainPassword,
+            useSamePasswordForLocks: this.useSamePasswordForLocks,
+            keepLastNCommits: this.keepLastNCommits,
+            remoteExists: this.remoteExists,
+          });
+          this.mainPassword = "";
+          this.close();
+        } catch (err) {
+          finishBtn.disabled = false;
+          new Notice(`Setup failed: ${err instanceof Error ? err.message : String(err)}`, 8000);
+        }
+      })();
     });
   }
 
@@ -1297,8 +1312,8 @@ export class GuideModal extends Modal {
     for (const s of [
       "Create a Google Cloud project and enable Google Drive API.",
       "Add only the drive.file scope to the OAuth consent screen.",
-      "Create an OAuth Client ID with redirect http://127.0.0.1:53682/callback.",
-      "Paste the Client ID in Settings > Google Drive, tap Get login URL, sign in, paste the returned URL or code, and tap Save.",
+      "Create an OAuth Client ID with redirect http://127.0.0.1:53682/callback (if Google creates a Desktop App client, copy its Client Secret too).",
+      "Paste the Client ID (and optional Client Secret) in Settings > Google Drive, tap Get login URL, sign in, copy the returned URL (even if the browser says site cannot be reached), paste it in AstralSync, and tap Save.",
     ]) {
       gdSteps.createEl("li", { text: s });
     }
@@ -1311,6 +1326,8 @@ export class GuideModal extends Modal {
     contentEl.createEl("h3", { text: "5. Passwords, Push, Pull & Recovery" });
     const tips = contentEl.createEl("ul");
     for (const t of [
+      "Encryption is best for general notes and journals (up to 15 MiB per file on mobile). A private repo already gives baseline privacy; enable encryption for extra protection against the cloud host.",
+      "Large files/attachments (videos, big PDFs) and large databases cannot be encrypted cleanly on mobile. Encrypted images/PDFs also cannot render in Obsidian's built-in viewer until you Remove lock or offline-decrypt them.",
       "One main password covers cloud sync and default locks; you can still set a custom password per note or folder.",
       "Forgotten passwords cannot be recovered.",
       "GitHub uses manual Push (30s cooldown). Pull checks the latest commit by default.",

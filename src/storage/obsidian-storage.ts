@@ -2,13 +2,14 @@ import type { App } from "obsidian";
 import { getParentFolder, normalizeVaultPath, toExactArrayBuffer } from "../crypto/encoding";
 import type { VaultStorage } from "../sync/engine";
 
-const PLUGIN_DATA_DIR = ".obsidian/plugins/astralsync";
-
 export class ObsidianVaultStorage implements VaultStorage {
   private readonly app: App;
+  private readonly pluginDataDir: string;
 
-  constructor(app: App) {
+  constructor(app: App, configDir?: string) {
     this.app = app;
+    const base = (configDir || app.vault.configDir || "").replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
+    this.pluginDataDir = `${base || "config"}/plugins/astralsync`;
   }
 
   private async ensureParentDirs(fullPath: string): Promise<void> {
@@ -55,12 +56,16 @@ export class ObsidianVaultStorage implements VaultStorage {
     }
   }
 
-  async backupFile(logicalPath: string, tag: string): Promise<string> {
+  async backupFile(
+    logicalPath: string,
+    tag: string,
+    existingBytes?: Uint8Array,
+  ): Promise<string> {
     const norm = normalizeVaultPath(logicalPath);
-    const raw = await this.readBytes(norm);
+    const raw = existingBytes ?? (await this.readBytes(norm));
     const safeTag = tag.replace(/[^a-zA-Z0-9_-]/g, "-") || "backup";
     const stamp = new Date().toISOString().replace(/[:.]/g, "-");
-    const backupPath = `${PLUGIN_DATA_DIR}/backups/${stamp}-${safeTag}/${norm}`;
+    const backupPath = `${this.pluginDataDir}/backups/${stamp}-${safeTag}/${norm}`;
     await this.ensureParentDirs(backupPath);
     await this.app.vault.adapter.writeBinary(backupPath, toExactArrayBuffer(raw));
     return backupPath;
@@ -71,14 +76,14 @@ export class ObsidianVaultStorage implements VaultStorage {
     encryptedBytes: Uint8Array,
   ): Promise<void> {
     const safeKey = objectKey.replace(/[^a-f0-9]/gi, "");
-    const target = `${PLUGIN_DATA_DIR}/base/${safeKey}.asb`;
+    const target = `${this.pluginDataDir}/base/${safeKey}.asb`;
     await this.ensureParentDirs(target);
     await this.app.vault.adapter.writeBinary(target, toExactArrayBuffer(encryptedBytes));
   }
 
   async readEncryptedBaseSnapshot(objectKey: string): Promise<Uint8Array | null> {
     const safeKey = objectKey.replace(/[^a-f0-9]/gi, "");
-    const target = `${PLUGIN_DATA_DIR}/base/${safeKey}.asb`;
+    const target = `${this.pluginDataDir}/base/${safeKey}.asb`;
     if (!(await this.app.vault.adapter.exists(target))) return null;
     const buf = await this.app.vault.adapter.readBinary(target);
     return new Uint8Array(buf);

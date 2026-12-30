@@ -122,7 +122,7 @@ export class AstralDashboardView extends ItemView {
       const wrap = statusGroup.createDiv({ cls: "astralsync-progress-wrap" });
       const bar = wrap.createDiv({ cls: "astralsync-progress-bar" });
       const fill = bar.createDiv({ cls: "astralsync-progress-fill" });
-      fill.style.width = `${Math.max(0, Math.min(100, progress.percent))}%`;
+      fill.setCssProps({ width: `${Math.max(0, Math.min(100, progress.percent))}%` });
       wrap.createDiv({
         cls: "astralsync-progress-text",
         text: `${progress.percent}% - ${progress.step}`,
@@ -154,7 +154,7 @@ export class AstralDashboardView extends ItemView {
 
     // Sync group (native Obsidian Setting rows)
     const syncSection = container.createDiv({ cls: "astralsync-group" });
-    syncSection.createEl("div", { cls: "astralsync-group-title", text: "Sync" });
+    syncSection.createDiv({ cls: "astralsync-group-title", text: "Sync" });
 
     new Setting(syncSection)
       .setName(pushLabel)
@@ -208,7 +208,7 @@ export class AstralDashboardView extends ItemView {
 
     // Locks group
     const lockSection = container.createDiv({ cls: "astralsync-group" });
-    lockSection.createEl("div", { cls: "astralsync-group-title", text: "Locks" });
+    lockSection.createDiv({ cls: "astralsync-group-title", text: "Locks" });
 
     new Setting(lockSection)
       .setName("Lock file")
@@ -219,7 +219,7 @@ export class AstralDashboardView extends ItemView {
           .setDisabled(isReadOnly)
           .onClick(async () => {
             const files = (await this.plugin.storage.listVaultFiles()).filter(
-              (f) => !shouldIgnoreVaultPath(f),
+              (f) => !shouldIgnoreVaultPath(f, this.plugin.getConfigDir()),
             );
             if (files.length === 0) {
               new Notice("No files in vault.");

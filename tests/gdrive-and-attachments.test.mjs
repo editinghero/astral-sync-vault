@@ -1,0 +1,708 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { execFileSync } from "node:child_process";
+
+import {
+  GoogleDriveSyncProvider,
+  GOOGLE_DRIVE_FILE_SCOPE,
+  LeaseConflictError,
+  LockManager,
+  MAX_SAFE_ENCRYPT_BYTES,
+  SyncEngine,
+  buildGoogleOAuthUrl,
+  bytesEqual,
+  createEncryptedExportArchive,
+  detectLockStateFromBytes,
+  exchangeGoogleOAuthCode,
+  extractEncryptedExportArchive,
+  generatePkcePair,
+  shouldIgnoreVaultPath,
+  utf8Decode,
+  utf8Encode,
+} from "../.test-dist/core.mjs";
+
+const TEST_OPS = 2;
+const TEST_MEM = 8 * 1024 * 1024;
+
+function makeMemoryStorage() {
+  const files = new Map();
+  const baseSnaps = new Map();
+  let backupSeq = 0;
+  return {
+    files,
+    async listVaultFiles() {
+      return Array.from(files.keys()).sort();
+    },
+    async exists(p) {
+      return files.has(p);
+    },
+    async readBytes(p) {
+      const v = files.get(p);
+      if (!v) throw new Error(`Missing: ${p}`);
+      return new Uint8Array(v);
+    },
+    async writeBytes(p, data) {
+      files.set(p, new Uint8Array(data));
+    },
+    async deleteFile(p) {
+      files.delete(p);
+    },
+    async backupFile(p, tag, existingBytes) {
+      const b = existingBytes ?? files.get(p);
+      const bp = `.obsidian/plugins/astralsync/backups/${++backupSeq}-${tag}/${p}`;
+      files.set(bp, new Uint8Array(b));
+      return bp;
+    },
+    async saveEncryptedBaseSnapshot(key, bytes) {
+      baseSnaps.set(key, new Uint8Array(bytes));
+    },
+    async readEncryptedBaseSnapshot(key) {
+      const b = baseSnaps.get(key);
+      return b ? new Uint8Array(b) : null;
+    },
+  };
+}
+
+function makeDriveMockServer() {
+  let idSeq = 1;
+  let folderId = "";
+  const store = new Map(); // id -> { id, name, parent, mimeType, version, bytes, trashed }
+  let resumableSessions = new Map();
+  let expiredTokenOnce = false;
+  let stale404Ids = new Set();
+  const requests = [];
+
+  function findMatching(name, parent, isFolder) {
+    if (parent !== "root" && !store.has(parent)) return null;
+    for (const f of store.values()) {
+      if (f.trashed) continue;
+      if (f.name !== name || f.parent !== parent) continue;
+      const fIsFolder = f.mimeType === "application/vnd.google-apps.folder";
+      if (fIsFolder === isFolder) return f;
+    }
+    return null;
+  }
+
+  function parseMultipart(bodyBuf, contentType) {
+    const m = /boundary=([^\s;]+)/.exec(contentType);
+    assert.ok(m, `Missing multipart boundary in ${contentType}`);
+    const boundary = `--${m[1]}`;
+    const raw = Buffer.from(bodyBuf);
+    const firstEnd = raw.indexOf("\r\n\r\n");
+    const jsonHeaderEnd = raw.indexOf("\r\n\r\n", firstEnd + 4);
+    const firstPart = raw.subarray(raw.indexOf(boundary) + boundary.length + 2);
+    const metaStart = firstPart.indexOf("\r\n\r\n") + 4;
+    const nextBoundary = firstPart.indexOf(`\r\n${boundary}`);
+    const metaJson = JSON.parse(firstPart.subarray(metaStart, nextBoundary).toString("utf8"));
+    const secondPart = firstPart.subarray(nextBoundary + 2 + boundary.length + 2);
+    const dataStart = secondPart.indexOf("\r\n\r\n") + 4;
+    const endBoundary = secondPart.lastIndexOf(`\r\n${boundary}--`);
+    const fileBytes = new Uint8Array(secondPart.subarray(dataStart, endBoundary));
+    void jsonHeaderEnd;
+    return { metaJson, fileBytes };
+  }
+
+  const http = async (req) => {
+    requests.push({ method: req.method, url: req.url });
+    if (req.url === "https://oauth2.googleapis.com/token") {
+      const params = new URLSearchParams(String(req.body ?? ""));
+      if (params.get("grant_type") === "authorization_code") {
+        return {
+          status: 200,
+          headers: {},
+          text: JSON.stringify({
+            access_token: "fresh-access",
+            refresh_token: "fresh-refresh",
+            expires_in: 3600,
+          }),
+          arrayBuffer: new ArrayBuffer(0),
+        };
+      }
+      if (params.get("grant_type") === "refresh_token") {
+        return {
+          status: 200,
+          headers: {},
+          text: JSON.stringify({
+            access_token: "rotated-access",
+            refresh_token: "rotated-refresh",
+            expires_in: 3600,
+          }),
+          arrayBuffer: new ArrayBuffer(0),
+        };
+      }
+    }
+
+    if (req.url.includes("/changes/startPageToken")) {
+      return {
+        status: 200,
+        headers: {},
+        text: JSON.stringify({ startPageToken: "tok-10" }),
+        arrayBuffer: new ArrayBuffer(0),
+      };
+    }
+
+    if (req.url.includes("/drive/v3/changes?")) {
+      if (expiredTokenOnce) {
+        expiredTokenOnce = false;
+        return { status: 410, headers: {}, text: "gone", arrayBuffer: new ArrayBuffer(0) };
+      }
+      return {
+        status: 200,
+        headers: {},
+        text: JSON.stringify({
+          newStartPageToken: "tok-11",
+          changes: [],
+        }),
+        arrayBuffer: new ArrayBuffer(0),
+      };
+    }
+
+    // Resumable PUT upload
+    if (req.url.startsWith("https://upload.example/session/")) {
+      const sess = resumableSessions.get(req.url);
+      assert.ok(sess, "Resumable session must exist");
+      const bytes = req.body instanceof Uint8Array ? new Uint8Array(req.body) : new Uint8Array(req.body);
+      let rec = sess.existingId ? store.get(sess.existingId) : undefined;
+      if (rec) {
+        rec.bytes = bytes;
+        rec.version = String(Number(rec.version) + 1);
+      } else {
+        const id = `file_${idSeq++}`;
+        rec = {
+          id,
+          name: sess.meta.name,
+          parent: sess.meta.parents?.[0] ?? "root",
+          mimeType: "application/octet-stream",
+          version: "1",
+          bytes,
+          trashed: false,
+        };
+        store.set(id, rec);
+      }
+      return {
+        status: 200,
+        headers: {},
+        text: JSON.stringify({ id: rec.id, version: rec.version }),
+        arrayBuffer: new ArrayBuffer(0),
+      };
+    }
+
+    // Resumable init
+    if (req.url.includes("uploadType=resumable")) {
+      const meta = JSON.parse(String(req.body));
+      const m = /\/files\/([^?]+)/.exec(req.url);
+      const existingId = m ? decodeURIComponent(m[1]) : undefined;
+      const loc = `https://upload.example/session/${idSeq++}`;
+      resumableSessions.set(loc, { meta, existingId });
+      return {
+        status: 200,
+        headers: { Location: loc },
+        text: "",
+        arrayBuffer: new ArrayBuffer(0),
+      };
+    }
+
+    // Multipart upload POST/PATCH
+    if (req.url.includes("uploadType=multipart")) {
+      const ct = req.headers?.["Content-Type"] ?? "";
+      const { metaJson, fileBytes } = parseMultipart(req.body, ct);
+      const m = /\/files\/([^?]+)/.exec(req.url);
+      const existingId = m ? decodeURIComponent(m[1]) : undefined;
+      if (!existingId && metaJson.parents?.[0] && metaJson.parents[0] !== "root" && !store.has(metaJson.parents[0])) {
+        return { status: 404, headers: {}, text: "parent not found", arrayBuffer: new ArrayBuffer(0) };
+      }
+      let rec = existingId ? store.get(existingId) : undefined;
+      if (rec) {
+        rec.bytes = fileBytes;
+        rec.version = String(Number(rec.version) + 1);
+      } else {
+        const id = `file_${idSeq++}`;
+        rec = {
+          id,
+          name: metaJson.name,
+          parent: metaJson.parents?.[0] ?? "root",
+          mimeType: "application/octet-stream",
+          version: "1",
+          bytes: fileBytes,
+          trashed: false,
+        };
+        store.set(id, rec);
+      }
+      return {
+        status: 200,
+        headers: {},
+        text: JSON.stringify({ id: rec.id, version: rec.version }),
+        arrayBuffer: new ArrayBuffer(0),
+      };
+    }
+
+    // Create folder
+    if (req.method === "POST" && req.url.endsWith("/drive/v3/files")) {
+      const body = JSON.parse(String(req.body));
+      const id = `folder_${idSeq++}`;
+      folderId = id;
+      store.set(id, {
+        id,
+        name: body.name,
+        parent: "root",
+        mimeType: body.mimeType,
+        version: "1",
+        bytes: new Uint8Array(0),
+        trashed: false,
+      });
+      return {
+        status: 200,
+        headers: {},
+        text: JSON.stringify({ id }),
+        arrayBuffer: new ArrayBuffer(0),
+      };
+    }
+
+    // Search files
+    if (req.method === "GET" && req.url.includes("/drive/v3/files?q=")) {
+      const u = new URL(req.url);
+      const q = u.searchParams.get("q") ?? "";
+      const nameM = /name = '([^']+)'/.exec(q);
+      const parentM = /'([^']+)' in parents/.exec(q);
+      const isFolder = q.includes("mimeType = 'application/vnd.google-apps.folder'");
+      const found = nameM && parentM ? findMatching(nameM[1], parentM[1], isFolder) : null;
+      return {
+        status: 200,
+        headers: {},
+        text: JSON.stringify({
+          files: found ? [{ id: found.id, name: found.name, version: found.version }] : [],
+        }),
+        arrayBuffer: new ArrayBuffer(0),
+      };
+    }
+
+    // Download media
+    if (req.method === "GET" && req.url.includes("?alt=media")) {
+      const m = /\/files\/([^?]+)/.exec(req.url);
+      const id = m ? decodeURIComponent(m[1]) : "";
+      if (stale404Ids.has(id)) {
+        stale404Ids.delete(id);
+        return { status: 404, headers: {}, text: "stale", arrayBuffer: new ArrayBuffer(0) };
+      }
+      const rec = store.get(id);
+      if (!rec || rec.trashed) {
+        return { status: 404, headers: {}, text: "not found", arrayBuffer: new ArrayBuffer(0) };
+      }
+      const copy = new Uint8Array(rec.bytes.byteLength);
+      copy.set(rec.bytes);
+      return {
+        status: 200,
+        headers: {},
+        text: "",
+        arrayBuffer: copy.buffer,
+      };
+    }
+
+    // Metadata check for folder
+    if (req.method === "GET" && /\/drive\/v3\/files\/[^?]+\?fields=id,trashed/.test(req.url)) {
+      const m = /\/files\/([^?]+)/.exec(req.url);
+      const id = m ? decodeURIComponent(m[1]) : "";
+      const rec = store.get(id);
+      if (!rec) return { status: 404, headers: {}, text: "missing", arrayBuffer: new ArrayBuffer(0) };
+      return {
+        status: 200,
+        headers: {},
+        text: JSON.stringify({ id: rec.id, trashed: rec.trashed }),
+        arrayBuffer: new ArrayBuffer(0),
+      };
+    }
+
+    throw new Error(`Unhandled mock Drive request: ${req.method} ${req.url}`);
+  };
+
+  return {
+    http,
+    store,
+    requests,
+    getFolderId: () => folderId,
+    triggerExpiredChangesOnce: () => {
+      expiredTokenOnce = true;
+    },
+    markStaleOnce: (id) => {
+      stale404Ids.add(id);
+    },
+    deleteFolder: (id) => {
+      store.delete(id);
+    },
+    listNamesInFolder: () =>
+      Array.from(store.values())
+        .filter((f) => f.parent === folderId && !f.trashed)
+        .map((f) => f.name)
+        .sort(),
+  };
+}
+
+function makeSettings(deviceId, deviceName, gdriveSettings, encryptedBackup = true) {
+  return {
+    device: { deviceId, deviceName },
+    kdf: { opsLimit: TEST_OPS, memLimit: TEST_MEM },
+    setupCompleted: true,
+    encryptedBackup,
+    useSamePasswordForLocks: true,
+    bootGateHeader: null,
+    bootFailedAttempts: 0,
+    bootLockoutUntil: 0,
+    promptStartupMode: true,
+    idleLockMinutes: 10,
+    primaryProvider: "gdrive",
+    secondaryProvider: "none",
+    github: {
+      authMethod: "pat",
+      clientId: "",
+      owner: "",
+      repo: "",
+      branch: "main",
+      token: "",
+      refreshToken: "",
+      tokenExpiresAt: 0,
+      connectedUser: "",
+      keepLastNCommits: 7,
+      cooldownSeconds: 30,
+    },
+    gdrive: gdriveSettings,
+    lastSyncedRevisionId: null,
+    lastPushedRevisionId: null,
+    lastSyncedAt: null,
+    lastSyncedByDevice: null,
+    lastSyncedByDeviceId: null,
+    lastRemoteHeadRefSha: null,
+    paused: false,
+  };
+}
+
+function makePending() {
+  return {
+    queuedConflicts: [],
+    pendingLocalChanges: [],
+    lastAutoApplied: [],
+    lastError: null,
+    lastAttemptAt: null,
+    rateLimitedUntil: 0,
+  };
+}
+
+test("Google Drive OAuth PKCE, refresh rotation, full SyncEngine push/pull, resumable >4MiB upload, 404/410 recovery", async () => {
+  const server = makeDriveMockServer();
+
+  // 1. PKCE + OAuth URL + token exchange
+  const pkce = await generatePkcePair();
+  assert.ok(pkce.codeVerifier.length >= 43);
+  assert.ok(pkce.codeChallenge.length >= 43);
+  const url = buildGoogleOAuthUrl({
+    clientId: "cid-123",
+    redirectUri: "http://127.0.0.1:53682/callback",
+    codeChallenge: pkce.codeChallenge,
+    state: "st",
+  });
+  assert.ok(url.includes(encodeURIComponent(GOOGLE_DRIVE_FILE_SCOPE)));
+
+  const exchanged = await exchangeGoogleOAuthCode(server.http, {
+    clientId: "cid-123",
+    clientSecret: "csec-xyz",
+    code: "auth-code",
+    redirectUri: "http://127.0.0.1:53682/callback",
+    codeVerifier: pkce.codeVerifier,
+  });
+  assert.equal(exchanged.accessToken, "fresh-access");
+  assert.equal(exchanged.refreshToken, "fresh-refresh");
+
+  // 2. Expired access token refreshes and persists rotated refresh_token
+  const now = Date.now();
+  const gdSettings = {
+    clientId: "cid-123",
+    clientSecret: "csec-xyz",
+    accessToken: "expired",
+    refreshToken: "old-refresh",
+    tokenExpiresAt: now - 5000,
+    rootFolderId: "",
+    startPageToken: "",
+    pollIntervalSeconds: 15,
+  };
+  let savedCount = 0;
+  const gd1 = new GoogleDriveSyncProvider(
+    () => gdSettings,
+    async () => {
+      savedCount++;
+    },
+    server.http,
+    () => now,
+  );
+  const headEmpty = await gd1.getRemoteHead();
+  assert.equal(headEmpty.exists, false);
+  assert.equal(gdSettings.accessToken, "rotated-access");
+  assert.equal(gdSettings.refreshToken, "rotated-refresh");
+  assert.ok(savedCount >= 2);
+  const testRes = await gd1.testConnection();
+  assert.equal(testRes.ok, true);
+
+  // 3. Full SyncEngine push with Markdown + binary attachment
+  const st1 = makeMemoryStorage();
+  const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 250, 255]);
+  await st1.writeBytes("notes/hello.md", utf8Encode("Hello Drive"));
+  await st1.writeBytes("assets/pic.png", pngBytes);
+
+  const lm1 = new LockManager();
+  let base1 = null;
+  const s1 = makeSettings("dev-1", "Phone", gdSettings);
+  const eng1 = new SyncEngine({
+    storage: st1,
+    lockManager: lm1,
+    getSettings: () => s1,
+    getPending: () => makePending(),
+    getBaseManifest: () => base1,
+    setBaseManifest: (m) => {
+      base1 = m;
+    },
+    persistState: async () => undefined,
+    nowFn: () => now,
+  });
+  eng1.setProviders(gd1, null);
+  await eng1.initializeOrUnlockSyncKey("drive-master-pw");
+  const pushed = await eng1.pushLocal({ manual: true });
+  assert.equal(pushed.pushed, true);
+  assert.equal(pushed.uploadedBlobCount, 2);
+
+  // Remote folder must contain only opaque names (no note paths)
+  const names = server.listNamesInFolder();
+  assert.ok(names.includes("astralsync.vault.json"));
+  assert.ok(names.includes("meta_latest.asm"));
+  assert.equal(names.some((n) => n.includes("hello") || n.includes("pic")), false);
+
+  // 4. Device 2 pulls from Google Drive and verifies binary PNG round-trip
+  const st2 = makeMemoryStorage();
+  const lm2 = new LockManager();
+  let base2 = null;
+  const gdSettings2 = { ...gdSettings, rootFolderId: "", startPageToken: "" };
+  const gd2 = new GoogleDriveSyncProvider(() => gdSettings2, async () => undefined, server.http, () => now);
+  const s2 = makeSettings("dev-2", "Laptop", gdSettings2);
+  const eng2 = new SyncEngine({
+    storage: st2,
+    lockManager: lm2,
+    getSettings: () => s2,
+    getPending: () => makePending(),
+    getBaseManifest: () => base2,
+    setBaseManifest: (m) => {
+      base2 = m;
+    },
+    persistState: async () => undefined,
+    nowFn: () => now,
+  });
+  eng2.setProviders(gd2, null);
+  await eng2.initializeOrUnlockSyncKey("drive-master-pw");
+
+  // Force a stale cached 404 on meta_latest.asm to verify eviction + retry
+  const metaRec = Array.from(server.store.values()).find((f) => f.name === "meta_latest.asm");
+  assert.ok(metaRec);
+  server.markStaleOnce(metaRec.id);
+  const pullRes = await eng2.runAutoDrivePullStep();
+  assert.deepEqual(pullRes.autoApplied.sort(), ["assets/pic.png", "notes/hello.md"]);
+  assert.equal(utf8Decode(await st2.readBytes("notes/hello.md")), "Hello Drive");
+  assert.ok(bytesEqual(await st2.readBytes("assets/pic.png"), pngBytes));
+
+  // 5. Expired changes.list token (410) recovers cleanly
+  gdSettings2.startPageToken = "expired-tok";
+  server.triggerExpiredChangesOnce();
+  const changes = await gd2.getChanges();
+  assert.equal(changes.newStartPageToken, "tok-10");
+
+  // 6. Lease conflict on stale expectedHeadRefSha
+  await assert.rejects(
+    () =>
+      gd2.commitRevision({
+        expectedHeadRefSha: "stale-ver",
+        revisionId: "r2",
+        manifestBytes: new Uint8Array([1]),
+        newBlobs: {},
+        retainedObjectIds: new Set(),
+      }),
+    LeaseConflictError,
+  );
+
+  // 7. Resumable upload (> 4 MiB) works end-to-end
+  const bigBytes = new Uint8Array(4 * 1024 * 1024 + 512);
+  bigBytes[0] = 0x25;
+  bigBytes[1] = 0x50;
+  bigBytes[bigBytes.length - 1] = 0xaa;
+  const bigHead = await gd2.getRemoteHead();
+  await gd2.commitRevision({
+    expectedHeadRefSha: bigHead.headRefSha,
+    revisionId: "r-big",
+    manifestBytes: new Uint8Array([1, 2, 3]),
+    newBlobs: { "obj/bigfile.asb": bigBytes },
+    retainedObjectIds: new Set(["obj/bigfile.asb"]),
+  });
+  assert.ok(server.requests.some((r) => r.url.includes("uploadType=resumable")));
+  const downloadedBig = await gd2.downloadBlob("obj/bigfile.asb");
+  assert.ok(bytesEqual(downloadedBig, bigBytes));
+
+  // 8. Deleted rootFolderId triggers refresh + retry on upload and succeeds in recreated folder
+  const oldFolder = server.getFolderId();
+  server.deleteFolder(oldFolder);
+  const newHead = await gd1.commitRevision({
+    expectedHeadRefSha: null,
+    revisionId: "r-after-delete",
+    manifestBytes: new Uint8Array([9, 9]),
+    newBlobs: { "obj/after.asb": new Uint8Array([7, 8, 9]) },
+    retainedObjectIds: new Set(["obj/after.asb"]),
+  });
+  assert.equal(newHead.revisionId, "r-after-delete");
+  assert.notEqual(gdSettings.rootFolderId, oldFolder);
+  assert.ok(server.store.has(gdSettings.rootFolderId));
+});
+
+test("multi-chunk binary attachment locking, offline-decrypt CLI, binary merge protection, 15MiB limit, and custom configDir", async () => {
+  // Custom configDir ignore check
+  assert.equal(shouldIgnoreVaultPath(".myconfig/plugins/astralsync/data.json", ".myconfig"), true);
+  assert.equal(shouldIgnoreVaultPath(".obsidian/workspace.json", ".myconfig"), false);
+  assert.equal(shouldIgnoreVaultPath("notes/a.md", ".myconfig"), false);
+
+  // 2.3 MiB binary attachment (multi-chunk: 3 chunks of 1 MiB)
+  const size = 2 * 1024 * 1024 + 300_000;
+  const bin = new Uint8Array(size);
+  bin.set([0x25, 0x50, 0x44, 0x46, 0x2d, 0x31, 0x2e, 0x37], 0); // %PDF-1.7
+  for (let i = 8; i < size; i++) bin[i] = (i * 31 + 7) & 0xff;
+
+  const lm = new LockManager();
+  const scope = await lm.createLockScope({
+    scopeType: "note",
+    targetPath: "docs/scan.pdf",
+    password: "attach-password",
+    opsLimit: TEST_OPS,
+    memLimit: TEST_MEM,
+  });
+  const encrypted = await lm.encryptFileBytesForScope("docs/scan.pdf", bin, scope.scopeId);
+  const det = detectLockStateFromBytes("docs/scan.pdf", encrypted);
+  assert.equal(det.lockState, "locked");
+  assert.equal(det.scopeId, scope.scopeId);
+
+  lm.lockAll();
+  assert.equal(lm.isScopeUnlocked(scope.scopeId), false);
+  await lm.unlockEnvelopeWithPassword("docs/scan.pdf", encrypted, "attach-password");
+  const dec = await lm.decryptFileBytesInMemory("docs/scan.pdf", encrypted);
+  assert.ok(bytesEqual(dec.plaintext, bin));
+
+  // Verify standalone offline-decrypt.mjs handles multi-chunk binary attachment cleanly
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "as-att-"));
+  try {
+    const encPath = path.join(tmpDir, "scan.pdf.enc");
+    const outPath = path.join(tmpDir, "scan.pdf.out");
+    fs.writeFileSync(encPath, encrypted);
+    execFileSync("node", ["scripts/offline-decrypt.mjs", encPath, outPath, "--password-stdin"], {
+      input: "attach-password",
+    });
+    assert.ok(bytesEqual(new Uint8Array(fs.readFileSync(outPath)), bin));
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+
+  // Export archive round-trip with binary attachment
+  const archive = await createEncryptedExportArchive(
+    [{ logicalPath: "docs/scan.pdf", lockState: "unlocked", data: bin }],
+    "exp-pw",
+    TEST_OPS,
+    TEST_MEM,
+  );
+  const extracted = await extractEncryptedExportArchive(archive, "exp-pw");
+  assert.equal(extracted.files.length, 1);
+  assert.ok(bytesEqual(extracted.files[0].data, bin));
+
+  // Binary merge protection keeps both copies without UTF-8 corruption
+  const st = makeMemoryStorage();
+  const rawLocal = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0xff, 0x00, 0xaa]);
+  const rawRemote = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0xfe, 0x01, 0xbb]);
+  await st.writeBytes("img/a.png", rawLocal);
+  const server = makeDriveMockServer();
+  const gdSettings = {
+    clientId: "cid",
+    clientSecret: "",
+    accessToken: "atk",
+    refreshToken: "",
+    tokenExpiresAt: Date.now() + 3600_000,
+    rootFolderId: "",
+    startPageToken: "",
+    pollIntervalSeconds: 15,
+  };
+  const gd = new GoogleDriveSyncProvider(() => gdSettings, async () => undefined, server.http);
+  const eng = new SyncEngine({
+    storage: st,
+    lockManager: new LockManager(),
+    getSettings: () => makeSettings("d1", "Phone", gdSettings, false),
+    getPending: () => makePending(),
+    getBaseManifest: () => null,
+    setBaseManifest: () => undefined,
+    persistState: async () => undefined,
+  });
+  eng.setProviders(gd, null);
+  await gd.commitRevision({
+    expectedHeadRefSha: null,
+    revisionId: "r-img",
+    manifestBytes: utf8Encode("{}"),
+    newBlobs: { "obj/imgremote.asb": rawRemote },
+    retainedObjectIds: new Set(["obj/imgremote.asb"]),
+  });
+  const mergeRes = await eng.resolveDiffRow({
+    row: {
+      id: "img/a.png",
+      logicalPath: "img/a.png",
+      itemName: "a.png",
+      folder: "img",
+      changeType: "conflict",
+      localStatus: "edited",
+      remoteStatus: "edited",
+      syncedBy: "Laptop",
+      syncedAt: "2026-12-30T00:00:00Z",
+      isLocked: false,
+      requiresConfirmation: false,
+      remoteEntry: {
+        logicalPath: "img/a.png",
+        remoteObjectId: "obj/imgremote.asb",
+        contentHash: "h2",
+        plainSize: rawRemote.length,
+        lockState: "unlocked",
+      },
+      availableActions: ["keep-local", "use-remote", "merge", "keep-both"],
+    },
+    action: "merge",
+    remoteManifest: {
+      v: 1,
+      revisionId: "rev12345",
+      parentRevisionId: null,
+      deviceId: "d2",
+      deviceName: "Laptop",
+      syncedAt: "2026-12-30T00:00:00Z",
+      files: {},
+      keyring: {},
+    },
+  });
+  assert.equal(mergeRes.applied, false);
+  assert.ok(mergeRes.conflictCopyPath);
+  assert.ok(bytesEqual(await st.readBytes("img/a.png"), rawLocal));
+  assert.ok(bytesEqual(await st.readBytes(mergeRes.conflictCopyPath), rawRemote));
+
+  // Oversized >15 MiB encryption fails cleanly with human-readable message
+  const stHuge = makeMemoryStorage();
+  stHuge.files.set("video/huge.mp4", new Uint8Array(MAX_SAFE_ENCRYPT_BYTES + 1));
+  const engHuge = new SyncEngine({
+    storage: stHuge,
+    lockManager: new LockManager(),
+    getSettings: () => makeSettings("d1", "Phone", gdSettings, true),
+    getPending: () => makePending(),
+    getBaseManifest: () => null,
+    setBaseManifest: () => undefined,
+    persistState: async () => undefined,
+  });
+  engHuge.setProviders(gd, null);
+  await engHuge.initializeOrUnlockSyncKey("pw-huge");
+  await assert.rejects(
+    () => engHuge.pushLocal({ manual: true, afterDiffReview: true }),
+    /15 MiB/,
+  );
+});

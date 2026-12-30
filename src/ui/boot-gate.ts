@@ -97,16 +97,15 @@ export class BootGateOverlay {
   }
 
   private hideAppBehind(hidden: boolean): void {
-    const appEl = document.querySelector(".app-container") as HTMLElement | null;
+    const appEl = document.querySelector<HTMLElement>(".app-container");
     if (!appEl) return;
+    appEl.classList.toggle("astralsync-app-hidden", hidden);
     if (hidden) {
-      appEl.style.visibility = "hidden";
       appEl.setAttribute("aria-hidden", "true");
-      (appEl as unknown as { inert?: boolean }).inert = true;
+      (appEl as HTMLElement & { inert?: boolean }).inert = true;
     } else {
-      appEl.style.visibility = "";
       appEl.removeAttribute("aria-hidden");
-      (appEl as unknown as { inert?: boolean }).inert = false;
+      (appEl as HTMLElement & { inert?: boolean }).inert = false;
     }
   }
 
@@ -160,13 +159,14 @@ export class BootGateOverlay {
     }
     if (this.rootEl) this.rootEl.remove();
 
-    const root = document.createElement("div");
-    root.className = "astralsync-boot-gate";
-    root.setAttribute("role", "dialog");
-    root.setAttribute("aria-modal", "true");
-
-    const card = document.createElement("div");
-    card.className = "astralsync-boot-card";
+    const root = document.body.createDiv({
+      cls: "astralsync-boot-gate",
+      attr: {
+        role: "dialog",
+        "aria-modal": "true",
+      },
+    });
+    const card = root.createDiv({ cls: "astralsync-boot-card" });
 
     if (this.step === "password") {
       this.renderPasswordStep(card);
@@ -174,26 +174,24 @@ export class BootGateOverlay {
       this.renderModeStep(card);
     }
 
-    root.appendChild(card);
-    document.body.appendChild(root);
     this.rootEl = root;
   }
 
   private renderPasswordStep(card: HTMLElement): void {
-    const title = document.createElement("h2");
-    title.textContent = "AstralSync";
-    card.appendChild(title);
+    card.createEl("h2", { text: "AstralSync" });
+    card.createEl("p", {
+      cls: "astralsync-action-desc",
+      text: "Enter your master password to continue.",
+    });
 
-    const desc = document.createElement("p");
-    desc.className = "astralsync-action-desc";
-    desc.textContent = "Enter your master password to continue.";
-    card.appendChild(desc);
-
-    const input = document.createElement("input");
-    input.type = "password";
-    input.className = "astralsync-boot-input";
-    input.placeholder = "Master password";
-    input.autocomplete = "off";
+    const input = card.createEl("input", {
+      type: "password",
+      cls: "astralsync-boot-input",
+      attr: {
+        placeholder: "Master password",
+        autocomplete: "off",
+      },
+    });
     input.addEventListener("focus", () => {
       window.setTimeout(() => {
         try {
@@ -203,17 +201,13 @@ export class BootGateOverlay {
         }
       }, 220);
     });
-    card.appendChild(input);
 
-    const status = document.createElement("div");
-    status.className = "astralsync-boot-status";
-    card.appendChild(status);
-
-    const nextBtn = document.createElement("button");
-    nextBtn.type = "button";
-    nextBtn.className = "mod-cta astralsync-boot-btn";
-    nextBtn.textContent = "Next";
-    card.appendChild(nextBtn);
+    const status = card.createDiv({ cls: "astralsync-boot-status" });
+    const nextBtn = card.createEl("button", {
+      cls: "mod-cta astralsync-boot-btn",
+      text: "Next",
+      attr: { type: "button" },
+    });
 
     const refreshLockoutUi = () => {
       const st = this.getLockoutState();
@@ -297,12 +291,8 @@ export class BootGateOverlay {
   }
 
   private renderModeStep(card: HTMLElement): void {
-    const title = document.createElement("h2");
-    title.textContent = "Choose mode";
-    card.appendChild(title);
-
-    const list = document.createElement("div");
-    list.className = "astralsync-startup-list";
+    card.createEl("h2", { text: "Choose mode" });
+    const list = card.createDiv({ cls: "astralsync-startup-list" });
 
     const modes: Array<{ mode: StartupMode; title: string; desc: string; cta?: boolean }> = [
       {
@@ -324,33 +314,20 @@ export class BootGateOverlay {
     ];
 
     for (const m of modes) {
-      const row = document.createElement("div");
-      row.className = "astralsync-startup-item";
+      const row = list.createDiv({ cls: "astralsync-startup-item" });
+      const textWrap = row.createDiv({ cls: "astralsync-startup-item-text" });
+      textWrap.createEl("strong", { text: m.title });
+      textWrap.createDiv({ cls: "astralsync-startup-item-desc", text: m.desc });
 
-      const textWrap = document.createElement("div");
-      textWrap.className = "astralsync-startup-item-text";
-      const label = document.createElement("strong");
-      label.textContent = m.title;
-      const desc = document.createElement("div");
-      desc.className = "astralsync-startup-item-desc";
-      desc.textContent = m.desc;
-      textWrap.appendChild(label);
-      textWrap.appendChild(desc);
-
-      const btn = document.createElement("button");
-      btn.type = "button";
-      btn.textContent = m.title;
-      if (m.cta) btn.className = "mod-cta";
+      const btn = row.createEl("button", {
+        text: m.title,
+        cls: m.cta ? "mod-cta" : undefined,
+        attr: { type: "button" },
+      });
       btn.addEventListener("click", () => {
         this.finishWith(this.verifiedPassword, m.mode);
       });
-
-      row.appendChild(textWrap);
-      row.appendChild(btn);
-      list.appendChild(row);
     }
-
-    card.appendChild(list);
   }
 
   private finishWith(password: string, mode: StartupMode): void {

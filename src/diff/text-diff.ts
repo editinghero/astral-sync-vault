@@ -69,8 +69,10 @@ export function computeLineDiff(leftText: string, rightText: string): DiffLine[]
     const n = midA.length;
     const m = midB.length;
     // DP table using Uint32Array rows for compact memory
-    const dp: Uint32Array[] = new Array(n + 1);
-    for (let i = 0; i <= n; i++) dp[i] = new Uint32Array(m + 1);
+    const dp: Uint32Array[] = Array.from(
+      { length: n + 1 },
+      () => new Uint32Array(m + 1),
+    );
     for (let i = n - 1; i >= 0; i--) {
       for (let j = m - 1; j >= 0; j--) {
         if (midA[i] === midB[j]) {

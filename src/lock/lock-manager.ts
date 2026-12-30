@@ -131,7 +131,15 @@ export class LockManager {
     this.deletedScopeIds = new Set(opts?.deletedScopeIds ?? []);
     this.nowFn = opts?.nowFn ?? (() => Date.now());
     this.sleepFn =
-      opts?.sleepFn ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
+      opts?.sleepFn ??
+      ((ms) =>
+        new Promise((resolve) => {
+          if (typeof window !== "undefined") {
+            window.setTimeout(resolve, ms);
+          } else {
+            resolve();
+          }
+        }));
     this.lastActivityAt = this.nowFn();
     // Always start completely locked; flag crash recovery if previous session exited while unlocked.
     this.crashRecoveredFromUnlocked = Boolean(opts?.previousSessionActiveUnlocked);

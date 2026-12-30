@@ -13,7 +13,7 @@
     "vectors": "node scripts/generate-vectors.mjs"
   },
   "dependencies": {
-    "libsodium-wrappers-sumo": "^0.9.0"
+    "libsodium-wrappers-sumo": "0.9.0"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",

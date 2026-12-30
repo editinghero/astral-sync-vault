@@ -2,7 +2,6 @@ import type { App } from "obsidian";
 import type { LockScopeRecord } from "../types";
 import type { LockManager } from "../lock/lock-manager";
 
-const STYLE_ELEMENT_ID = "astralsync-explorer-mask";
 const STRIP_CLASS = "astralsync-explorer-strip";
 const LOCKED_ATTR = "data-astralsync-locked";
 
@@ -16,6 +15,8 @@ function normPath(p: string): string {
  * so users know to use neutral names for sensitive notes/folders), blocks touch/click
  * interaction on locked items so they prompt to unlock instead of opening, and renders
  * the rounded status/Push/Home strip at the top of the File Explorer.
+ *
+ * Styling lives in styles.css (no runtime <style> element creation).
  */
 export class ExplorerMaskManager {
   private readonly app: App;
@@ -27,7 +28,6 @@ export class ExplorerMaskManager {
   private readonly onOpenHome: () => void;
   private readonly onPrimaryAction: () => void;
 
-  private styleEl: HTMLStyleElement | null = null;
   private observer: MutationObserver | null = null;
   private rafPending = false;
   private eventHandlers: Array<{ type: string; fn: (ev: Event) => void }> = [];
@@ -53,11 +53,6 @@ export class ExplorerMaskManager {
   }
 
   attach(): void {
-    if (!this.styleEl) {
-      this.styleEl = document.createElement("style");
-      this.styleEl.id = STYLE_ELEMENT_ID;
-      document.head.appendChild(this.styleEl);
-    }
     if (this.eventHandlers.length === 0) {
       const handler = (ev: Event) => this.handleInteractCapture(ev);
       for (const type of ["pointerdown", "touchstart", "click"]) {
@@ -80,10 +75,6 @@ export class ExplorerMaskManager {
   }
 
   detach(): void {
-    if (this.styleEl) {
-      this.styleEl.remove();
-      this.styleEl = null;
-    }
     for (const h of this.eventHandlers) {
       document.removeEventListener(h.type, h.fn, true);
     }
@@ -99,7 +90,6 @@ export class ExplorerMaskManager {
   }
 
   update(): void {
-    this.updateStyles();
     this.applyDomBadges();
     this.updateExplorerStrip();
   }
@@ -122,31 +112,6 @@ export class ExplorerMaskManager {
         return path === target || path.startsWith(`${target}/`);
       }) ?? null
     );
-  }
-
-  private updateStyles(): void {
-    if (!this.styleEl) return;
-    // Keep real names visible (names are NOT encrypted on disk), just show subtle "(locked)" label
-    // and keep locked folder contents collapsed until unlocked.
-    this.styleEl.textContent = `
-      .tree-item.nav-folder[${LOCKED_ATTR}="folder"] > .tree-item-children,
-      .tree-item.nav-folder[${LOCKED_ATTR}="folder"] > .nav-folder-children {
-        display: none !important;
-      }
-      [${LOCKED_ATTR}="folder"] > .tree-item-self .tree-item-inner::after,
-      [${LOCKED_ATTR}="folder"] > .tree-item-self .nav-folder-title-content::after,
-      .tree-item-self[${LOCKED_ATTR}="note"] .tree-item-inner::after,
-      .tree-item-self[${LOCKED_ATTR}="note"] .nav-file-title-content::after,
-      .tree-item-self[${LOCKED_ATTR}="vault"] .tree-item-inner::after {
-        content: " (locked)";
-        font-size: 0.85em;
-        color: var(--text-muted);
-      }
-      [${LOCKED_ATTR}="folder"] .collapse-icon,
-      [${LOCKED_ATTR}="folder"] .nav-folder-collapse-indicator {
-        opacity: 0.35;
-      }
-    `;
   }
 
   private applyDomBadges(): void {
@@ -202,56 +167,51 @@ export class ExplorerMaskManager {
     for (const leaf of leaves) {
       const container = leaf.view.containerEl;
       if (!container) continue;
-      let strip = container.querySelector(`.${STRIP_CLASS}`) as HTMLElement | null;
+      let strip = container.querySelector<HTMLElement>(`.${STRIP_CLASS}`);
       if (!strip) {
-        strip = document.createElement("div");
-        strip.className = STRIP_CLASS;
+        strip = container.createDiv({ cls: STRIP_CLASS });
         const header = container.querySelector(".nav-header");
-        if (header && header.parentElement) {
+        if (header?.parentElement) {
           header.parentElement.insertBefore(strip, header);
         } else {
           container.prepend(strip);
         }
       }
-      strip.innerHTML = "";
-      const statusSpan = document.createElement("span");
-      statusSpan.className = `astralsync-badge ${this.getStatusClass()}`;
-      statusSpan.textContent = this.getStatusText();
-      strip.appendChild(statusSpan);
+      strip.empty();
+      strip.createSpan({
+        cls: `astralsync-badge ${this.getStatusClass()}`,
+        text: this.getStatusText(),
+      });
 
-      const actions = document.createElement("span");
-      actions.className = "astralsync-strip-actions";
+      const actions = strip.createSpan({ cls: "astralsync-strip-actions" });
 
-      const syncBtn = document.createElement("button");
-      syncBtn.type = "button";
-      syncBtn.className = "astralsync-strip-btn";
-      syncBtn.textContent = this.getActionLabel();
+      const syncBtn = actions.createEl("button", {
+        cls: "astralsync-strip-btn",
+        text: this.getActionLabel(),
+        attr: { type: "button" },
+      });
       syncBtn.addEventListener("click", (ev) => {
         ev.stopPropagation();
         this.onPrimaryAction();
       });
-      actions.appendChild(syncBtn);
 
-      const openBtn = document.createElement("button");
-      openBtn.type = "button";
-      openBtn.className = "astralsync-strip-btn";
-      openBtn.textContent = "Home";
+      const openBtn = actions.createEl("button", {
+        cls: "astralsync-strip-btn",
+        text: "Home",
+        attr: { type: "button" },
+      });
       openBtn.addEventListener("click", (ev) => {
         ev.stopPropagation();
         this.onOpenHome();
       });
-      actions.appendChild(openBtn);
-
-      strip.appendChild(actions);
     }
   }
 
   private handleInteractCapture(ev: Event): void {
-    const target = ev.target as HTMLElement | null;
-    if (!target) return;
-    const row = target.closest(
+    if (!(ev.target instanceof Element)) return;
+    const row = ev.target.closest(
       '.workspace-leaf-content[data-type="file-explorer"] .tree-item-self[data-path], .workspace-leaf-content[data-type="file-explorer"] .nav-folder-title[data-path], .workspace-leaf-content[data-type="file-explorer"] .nav-file-title[data-path]',
-    ) as HTMLElement | null;
+    );
     if (!row) return;
     const rawPath = row.getAttribute("data-path");
     if (!rawPath) return;

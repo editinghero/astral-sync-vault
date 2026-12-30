@@ -9,7 +9,8 @@ import type {
   SyncStatus,
   SyncVaultHeader,
 } from "../types";
-import { utf8Decode, utf8Encode } from "../crypto/encoding";
+import { isMarkdownPath, utf8Decode, utf8Encode } from "../crypto/encoding";
+import { MAX_SAFE_ENCRYPT_BYTES } from "../types";
 import {
   blake2b256Hex,
   createSyncVaultHeader,
@@ -39,7 +40,11 @@ export interface VaultStorage {
   writeBytes(logicalPath: string, data: Uint8Array): Promise<void>;
   deleteFile(logicalPath: string): Promise<void>;
   exists(logicalPath: string): Promise<boolean>;
-  backupFile(logicalPath: string, tag: string): Promise<string>;
+  backupFile(
+    logicalPath: string,
+    tag: string,
+    existingBytes?: Uint8Array,
+  ): Promise<string>;
   saveEncryptedBaseSnapshot(objectKey: string, encryptedBytes: Uint8Array): Promise<void>;
   readEncryptedBaseSnapshot(objectKey: string): Promise<Uint8Array | null>;
 }
@@ -80,10 +85,17 @@ export interface ResolveActionResult {
   message: string;
 }
 
-const IGNORED_PREFIXES = [".obsidian/", ".trash/", ".git/"];
+const STATIC_IGNORED_PREFIXES = [".trash/", ".git/"];
 
-export function shouldIgnoreVaultPath(logicalPath: string): boolean {
-  return IGNORED_PREFIXES.some((prefix) => logicalPath.startsWith(prefix));
+export function shouldIgnoreVaultPath(
+  logicalPath: string,
+  configDir = ".obsidian",
+): boolean {
+  const normConfig = configDir.replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
+  if (normConfig && (logicalPath === normConfig || logicalPath.startsWith(`${normConfig}/`))) {
+    return true;
+  }
+  return STATIC_IGNORED_PREFIXES.some((prefix) => logicalPath.startsWith(prefix));
 }
 
 export class SyncEngine {
@@ -96,6 +108,7 @@ export class SyncEngine {
   private readonly persistState: () => Promise<void>;
   private readonly onStatusChange?: (status: SyncStatus, message?: string) => void;
   private readonly nowFn: () => number;
+  private readonly getConfigDir: () => string;
 
   private primaryProvider: SyncProvider | null = null;
   private secondaryProvider: SyncProvider | null = null;
@@ -115,6 +128,7 @@ export class SyncEngine {
     persistState: () => Promise<void>;
     onStatusChange?: (status: SyncStatus, message?: string) => void;
     nowFn?: () => number;
+    getConfigDir?: () => string;
   }) {
     this.storage = opts.storage;
     this.lockManager = opts.lockManager;
@@ -125,6 +139,7 @@ export class SyncEngine {
     this.persistState = opts.persistState;
     this.onStatusChange = opts.onStatusChange;
     this.nowFn = opts.nowFn ?? (() => Date.now());
+    this.getConfigDir = opts.getConfigDir ?? (() => ".obsidian");
   }
 
   setProviders(primary: SyncProvider | null, secondary: SyncProvider | null): void {
@@ -248,9 +263,10 @@ export class SyncEngine {
 
   async scanLocalFiles(): Promise<Record<string, LocalFileSnapshot>> {
     const all = await this.storage.listVaultFiles();
+    const configDir = this.getConfigDir();
     const out: Record<string, LocalFileSnapshot> = {};
     for (const logicalPath of all) {
-      if (shouldIgnoreVaultPath(logicalPath)) continue;
+      if (shouldIgnoreVaultPath(logicalPath, configDir)) continue;
       const bytes = await this.storage.readBytes(logicalPath);
       const hash = await blake2b256Hex(bytes);
       const det = detectLockStateFromBytes(logicalPath, bytes);
@@ -700,7 +716,22 @@ export class SyncEngine {
       }
     }
 
-    const backupPath = await this.storage.backupFile(row.logicalPath, "merge");
+    if (!isMarkdownPath(row.logicalPath)) {
+      const copyPath = buildConflictCopyPath(
+        row.logicalPath,
+        remoteManifest.deviceName,
+        remoteManifest.revisionId,
+      );
+      await this.storage.writeBytes(copyPath, remoteDiskBytes);
+      return {
+        applied: false,
+        conflictCopyPath: copyPath,
+        hadMergeConflict: true,
+        message: `Binary attachment cannot be text-merged. Kept both copies safely: "${copyPath}".`,
+      };
+    }
+
+    const backupPath = await this.storage.backupFile(row.logicalPath, "merge", localDiskBytes);
 
     let localPlainBytes: Uint8Array;
     let remotePlainBytes: Uint8Array;
@@ -907,6 +938,12 @@ export class SyncEngine {
         }
         onProgress?.(pct, `Encrypting ${processed}/${entries.length}`);
         const rawBytes = await this.storage.readBytes(logicalPath);
+        if (this.isEncryptedSync() && rawBytes.byteLength > MAX_SAFE_ENCRYPT_BYTES) {
+          const mib = (rawBytes.byteLength / (1024 * 1024)).toFixed(1);
+          throw new Error(
+            `"${logicalPath}" is ${mib} MiB (above the 15 MiB safe mobile encryption limit). Use unencrypted backup or move large files/databases out of this vault.`,
+          );
+        }
         const encBlob = await this.encryptBlobBytes(rawBytes);
         // Opaque random remote object ID (zero filename/structure leakage!)
         const remoteObjectId = `obj/${await randomIdHex(16)}.asb`;
@@ -1032,6 +1069,12 @@ export class SyncEngine {
 
     for (const [logicalPath, snap] of Object.entries(localFiles)) {
       const rawBytes = await this.storage.readBytes(logicalPath);
+      if (this.isEncryptedSync() && rawBytes.byteLength > MAX_SAFE_ENCRYPT_BYTES) {
+        const mib = (rawBytes.byteLength / (1024 * 1024)).toFixed(1);
+        throw new Error(
+          `"${logicalPath}" is ${mib} MiB (above the 15 MiB safe mobile encryption limit).`,
+        );
+      }
       const encBlob = await this.encryptBlobBytes(rawBytes);
       const remoteObjectId = `obj/${await randomIdHex(16)}.asb`;
       newBlobs[remoteObjectId] = encBlob;

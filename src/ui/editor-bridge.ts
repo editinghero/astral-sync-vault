@@ -1,5 +1,5 @@
 import type { App, TFile } from "obsidian";
-import { utf8Decode, utf8Encode } from "../crypto/encoding";
+import { isMarkdownPath, utf8Decode, utf8Encode } from "../crypto/encoding";
 import { zeroBytes } from "../crypto/envelope";
 import { detectLockStateFromBytes, type LockManager } from "../lock/lock-manager";
 
@@ -11,19 +11,15 @@ export const LOCKED_PLACEHOLDER_TEXT =
  *
  * Keeps normal Obsidian editing, live preview, formulas, and autosave working
  * directly inside Obsidian while storing ciphertext on disk:
- * - Intercepts Vault.read, Vault.cachedRead, Vault.modify, and Vault.process.
+ * - Intercepts Vault.read, Vault.cachedRead, Vault.modify, and Vault.process
+ *   for Markdown notes (binary attachments are left untouched so UTF-8 decoding
+ *   never corrupts non-text files).
  * - AstralSync's own storage layer uses vault.adapter.readBinary/writeBinary,
  *   so hashing, encryption, backups, and sync always touch raw disk bytes.
  * - While unlocked in memory, Vault.read/cachedRead return decrypted plaintext
  *   and Vault.modify/process re-encrypt before writing to disk.
  * - While locked, Vault.read returns a short placeholder and Vault.modify/process
  *   throw so Obsidian autosave can NEVER overwrite ciphertext on disk.
- *
- * Security caveats (documented openly in Settings & docs):
- * - Other installed plugins calling Vault.read/cachedRead while a note is unlocked
- *   in memory can see its decrypted plaintext.
- * - Obsidian's internal MetadataCache worker reads raw bytes directly from disk,
- *   so outgoing links/tags inside locked files are not indexed while encrypted.
  */
 export class ObsidianEditorBridge {
   private readonly app: App;
@@ -59,15 +55,21 @@ export class ObsidianEditorBridge {
       modify: (file: TFile, data: string, options?: unknown) => Promise<void>;
       process?: (file: TFile, fn: (data: string) => string, options?: unknown) => Promise<string>;
     };
-    this.origRead = vault.read.bind(vault);
-    this.origCachedRead = vault.cachedRead.bind(vault);
-    this.origModify = vault.modify.bind(vault);
-    this.origProcess = vault.process ? vault.process.bind(vault) : null;
+    const origRead = vault.read.bind(vault);
+    const origCachedRead = vault.cachedRead.bind(vault);
+    const origModify = vault.modify.bind(vault);
+    const origProcess = vault.process ? vault.process.bind(vault) : null;
+
+    this.origRead = origRead;
+    this.origCachedRead = origCachedRead;
+    this.origModify = origModify;
+    this.origProcess = origProcess;
 
     const readDecryptedOrPlaceholder = async (
       file: TFile,
       fallback: (f: TFile) => Promise<string>,
     ): Promise<string> => {
+      if (!isMarkdownPath(file.path)) return fallback(file);
       const raw = await fallback(file);
       const rawBytes = utf8Encode(raw);
       const det = detectLockStateFromBytes(file.path, rawBytes);
@@ -83,14 +85,18 @@ export class ObsidianEditorBridge {
       }
     };
 
-    vault.read = (file: TFile) => readDecryptedOrPlaceholder(file, this.origRead!);
-    vault.cachedRead = (file: TFile) => readDecryptedOrPlaceholder(file, this.origCachedRead!);
+    vault.read = (file: TFile) => readDecryptedOrPlaceholder(file, origRead);
+    vault.cachedRead = (file: TFile) => readDecryptedOrPlaceholder(file, origCachedRead);
 
     vault.modify = async (file: TFile, data: string, options?: unknown) => {
       if (this.isReadOnly()) {
         throw new Error("Read-only mode: switch to Edit mode to change notes.");
       }
-      const currentRaw = await this.origRead!(file);
+      if (!isMarkdownPath(file.path)) {
+        await origModify(file, data, options);
+        return;
+      }
+      const currentRaw = await origRead(file);
       const det = detectLockStateFromBytes(file.path, utf8Encode(currentRaw));
       if (det.lockState === "locked" && det.scopeId) {
         if (!this.lockManager.isScopeUnlocked(det.scopeId)) {
@@ -103,16 +109,16 @@ export class ObsidianEditorBridge {
             ptBytes,
             det.scopeId,
           );
-          await this.origModify!(file, utf8Decode(encrypted), options);
+          await origModify(file, utf8Decode(encrypted), options);
           return;
         } finally {
           zeroBytes(ptBytes);
         }
       }
-      await this.origModify!(file, data, options);
+      await origModify(file, data, options);
     };
 
-    if (this.origProcess) {
+    if (origProcess) {
       vault.process = async (
         file: TFile,
         fn: (data: string) => string,
@@ -121,10 +127,13 @@ export class ObsidianEditorBridge {
         if (this.isReadOnly()) {
           throw new Error("Read-only mode: switch to Edit mode to change notes.");
         }
-        const currentRaw = await this.origRead!(file);
+        if (!isMarkdownPath(file.path)) {
+          return origProcess(file, fn, options);
+        }
+        const currentRaw = await origRead(file);
         const det = detectLockStateFromBytes(file.path, utf8Encode(currentRaw));
         if (det.lockState !== "locked" || !det.scopeId) {
-          return this.origProcess!(file, fn, options);
+          return origProcess(file, fn, options);
         }
         if (!this.lockManager.isScopeUnlocked(det.scopeId)) {
           throw new Error(`Locked note "${file.path}": unlock before editing.`);
@@ -146,7 +155,7 @@ export class ObsidianEditorBridge {
             ptBytes,
             det.scopeId,
           );
-          await this.origModify!(file, utf8Decode(encrypted), options);
+          await origModify(file, utf8Decode(encrypted), options);
           return nextPlain;
         } finally {
           zeroBytes(ptBytes);

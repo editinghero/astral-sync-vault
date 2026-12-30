@@ -96,12 +96,28 @@
   margin: 8px 0;
 }
 
-/* Dashboard — matches Obsidian's flat single-layer rounded setting rows (NO nested double boxes!) */
-.astralsync-dashboard,
-.astralsync-settings {
-  padding: 12px 16px 140px 16px !important;
+/* Dashboard — flat single-layer rounded setting rows */
+.workspace-leaf-content .view-content.astralsync-dashboard {
+  padding: 12px 16px 140px 16px;
   max-width: 720px;
   margin: 0 auto;
+  box-sizing: border-box;
+  overflow-x: hidden;
+}
+
+/*
+ * Settings — do NOT override padding-top on .vertical-tab-content so Obsidian
+ * Mobile preserves its native safe-area / header topbar clearance for the first
+ * row ("Open Home"). Inner body adds horizontal breathing room and bottom scroll.
+ */
+.vertical-tab-content.astralsync-settings {
+  overflow-x: hidden;
+}
+
+.astralsync-settings-body {
+  max-width: 720px;
+  margin: 0 auto;
+  padding: 8px 4px 140px 4px;
   box-sizing: border-box;
   overflow-x: hidden;
 }
@@ -112,9 +128,9 @@
   box-sizing: border-box;
 }
 
-.astralsync-settings .setting-item-control,
-.astralsync-dashboard .setting-item-control {
-  flex-wrap: wrap !important;
+.astralsync-settings .setting-item .setting-item-control,
+.astralsync-dashboard .setting-item .setting-item-control {
+  flex-wrap: wrap;
   gap: 8px;
   max-width: 100%;
 }
@@ -165,7 +181,6 @@
   background: var(--background-secondary);
 }
 
-/* Keep each Setting item inside AstralSync Home as a clean single-layer Obsidian row */
 .astralsync-group .setting-item {
   border: 1px solid var(--background-modifier-border);
   border-radius: 14px;
@@ -216,15 +231,16 @@ details.astralsync-group summary {
   border-radius: 999px;
 }
 
-.astralsync-btn-selected {
-  border: 1px solid var(--interactive-accent) !important;
-  color: var(--text-normal) !important;
+.astralsync-dashboard .astralsync-mode-switcher button.astralsync-btn-selected {
+  border: 1px solid var(--interactive-accent);
+  color: var(--text-normal);
   font-weight: 600;
 }
 
-.astralsync-btn-danger-outline {
-  border: 1px solid var(--text-error) !important;
-  color: var(--text-error) !important;
+.astralsync-modal button.astralsync-btn-danger-outline,
+.astralsync-dashboard button.astralsync-btn-danger-outline {
+  border: 1px solid var(--text-error);
+  color: var(--text-error);
 }
 
 /* Progress bar */
@@ -253,7 +269,7 @@ details.astralsync-group summary {
   margin-top: 4px;
 }
 
-/* Balanced 3x2 footer grid (no orphan wrapped buttons) */
+/* Balanced 3x2 footer grid */
 .astralsync-footer-grid {
   display: grid;
   grid-template-columns: repeat(3, 1fr);
@@ -268,7 +284,7 @@ details.astralsync-group summary {
   padding: 6px 8px;
 }
 
-/* File Explorer rounded status strip (native Obsidian pill aesthetic) */
+/* File Explorer rounded status strip */
 .astralsync-explorer-strip {
   display: flex;
   justify-content: space-between;
@@ -289,58 +305,44 @@ details.astralsync-group summary {
   flex-shrink: 0;
 }
 
-.astralsync-strip-btn {
-  padding: 4px 12px !important;
-  min-height: 28px !important;
-  border-radius: 999px !important;
-  font-size: 0.9em !important;
+.workspace-leaf-content .astralsync-explorer-strip button.astralsync-strip-btn {
+  padding: 4px 12px;
+  min-height: 28px;
+  border-radius: 999px;
+  font-size: 0.9em;
   font-weight: 500;
-  border: 1px solid var(--background-modifier-border) !important;
-  background: var(--background-primary) !important;
-  color: var(--text-normal) !important;
+  border: 1px solid var(--background-modifier-border);
+  background: var(--background-primary);
+  color: var(--text-normal);
 }
 
-/* Compact centered non-closable Startup Mode modal (no :has() dependency for older Android WebViews!) */
-.modal-container.astralsync-startup-container,
-.modal-container:has(.astralsync-startup-modal) {
-  display: flex !important;
-  align-items: center !important;
-  justify-content: center !important;
-  padding: 16px !important;
+/* File Explorer locked item indicators (static CSS moved out of JS) */
+.workspace-leaf-content[data-type="file-explorer"] .tree-item.nav-folder[data-astralsync-locked="folder"] > .tree-item-children,
+.workspace-leaf-content[data-type="file-explorer"] .tree-item.nav-folder[data-astralsync-locked="folder"] > .nav-folder-children {
+  display: none;
 }
 
-.modal-container.astralsync-no-close .modal-close-button,
-.modal-container:has(.astralsync-startup-modal) .modal-close-button,
-.astralsync-startup-modal .modal-header,
-.astralsync-startup-modal .modal-close-button {
-  display: none !important;
-  visibility: hidden !important;
-  opacity: 0 !important;
-  pointer-events: none !important;
+.workspace-leaf-content[data-type="file-explorer"] [data-astralsync-locked="folder"] > .tree-item-self .tree-item-inner::after,
+.workspace-leaf-content[data-type="file-explorer"] [data-astralsync-locked="folder"] > .tree-item-self .nav-folder-title-content::after,
+.workspace-leaf-content[data-type="file-explorer"] .tree-item-self[data-astralsync-locked="note"] .tree-item-inner::after,
+.workspace-leaf-content[data-type="file-explorer"] .tree-item-self[data-astralsync-locked="note"] .nav-file-title-content::after,
+.workspace-leaf-content[data-type="file-explorer"] .tree-item-self[data-astralsync-locked="vault"] .tree-item-inner::after {
+  content: " (locked)";
+  font-size: 0.85em;
+  color: var(--text-muted);
 }
 
-.astralsync-startup-modal {
-  width: min(88vw, 340px) !important;
-  max-width: 340px !important;
-  height: auto !important;
-  max-height: none !important;
-  margin: auto !important;
-  border-radius: 18px !important;
-  padding: 16px 16px 18px 16px !important;
-  border: 1px solid var(--background-modifier-border) !important;
-  background: var(--background-primary) !important;
-  box-shadow: var(--shadow-l) !important;
+.workspace-leaf-content[data-type="file-explorer"] [data-astralsync-locked="folder"] .collapse-icon,
+.workspace-leaf-content[data-type="file-explorer"] [data-astralsync-locked="folder"] .nav-folder-collapse-indicator {
+  opacity: 0.35;
 }
 
-.astralsync-startup-modal .modal-content {
-  padding: 0 !important;
+/* Full-screen opaque boot gate helper class (replaces direct .style assignment) */
+body .app-container.astralsync-app-hidden {
+  visibility: hidden;
 }
 
-.astralsync-startup-modal h3 {
-  margin: 0 0 12px 2px !important;
-  font-size: 1.15em !important;
-}
-
+/* Boot gate mode selection rows */
 .astralsync-startup-list {
   display: flex;
   flex-direction: column;
@@ -381,24 +383,23 @@ details.astralsync-group summary {
 }
 
 /* Keyboard-safe top-positioned input/setup modals (below Android status bar, above keyboard) */
-.modal-container.astralsync-modal-container:not(.astralsync-startup-container),
-.modal-container:has(.astralsync-modal:not(.astralsync-startup-modal)) {
-  display: flex !important;
-  align-items: flex-start !important;
-  justify-content: center !important;
-  padding: max(44px, calc(env(safe-area-inset-top, 24px) + 20px)) 12px 28px 12px !important;
+body .modal-container.astralsync-modal-container {
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  padding: max(44px, calc(env(safe-area-inset-top, 24px) + 20px)) 12px 28px 12px;
   overflow-y: auto;
 }
 
-.astralsync-modal:not(.astralsync-startup-modal) {
-  width: min(94vw, 520px) !important;
-  max-height: calc(100dvh - 88px) !important;
-  overflow-y: auto !important;
-  border-radius: 18px !important;
-  border: 1px solid var(--background-modifier-border) !important;
+body .modal-container.astralsync-modal-container .modal.astralsync-modal {
+  width: min(94vw, 520px);
+  max-height: calc(100dvh - 88px);
+  overflow-y: auto;
+  border-radius: 18px;
+  border: 1px solid var(--background-modifier-border);
 }
 
-.astralsync-modal:not(.astralsync-startup-modal) .modal-content {
+body .modal-container.astralsync-modal-container .modal.astralsync-modal .modal-content {
   padding-bottom: max(28px, env(safe-area-inset-bottom, 20px));
 }
 
@@ -407,16 +408,16 @@ details.astralsync-group summary {
 }
 
 /* Full-screen opaque master password boot gate (NO X button, covers entire viewport) */
-.astralsync-boot-gate {
-  position: fixed !important;
-  inset: 0 !important;
-  z-index: 99999 !important;
-  display: flex !important;
-  align-items: flex-start !important;
-  justify-content: center !important;
-  padding: max(72px, calc(env(safe-area-inset-top, 24px) + 52px)) 20px 32px 20px !important;
-  background: var(--background-primary) !important;
-  overflow-y: auto !important;
+body > div.astralsync-boot-gate {
+  position: fixed;
+  inset: 0;
+  z-index: 99999;
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  padding: max(72px, calc(env(safe-area-inset-top, 24px) + 52px)) 20px 32px 20px;
+  background: var(--background-primary);
+  overflow-y: auto;
 }
 
 .astralsync-boot-card {
@@ -548,6 +549,10 @@ details.astralsync-group summary {
   gap: 10px;
   max-height: 56vh;
   overflow-y: auto;
+}
+
+.astralsync-diff-cards.astralsync-diff-cards-mobile {
+  display: flex;
 }
 
 .astralsync-diff-card {

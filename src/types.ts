@@ -276,3 +276,4 @@ export const DEFAULT_GITHUB_COOLDOWN_SECONDS = 30;
 export const DEFAULT_GDRIVE_POLL_SECONDS = 15;
 export const DEFAULT_KEEP_LAST_COMMITS = 7;
 export const LARGE_REPLACEMENT_DROP_RATIO = 0.4; // >40% shrink or >50% lines changed
+export const MAX_SAFE_ENCRYPT_BYTES = 15 * 1024 * 1024; // 15 MiB safe mobile encryption ceiling

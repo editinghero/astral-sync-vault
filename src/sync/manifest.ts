@@ -5,7 +5,6 @@ import {
   type DiffAction,
   type DiffRow,
   type LocalFileSnapshot,
-  type SyncFileEntry,
   type SyncManifest,
 } from "../types";
 import { getBaseName, getParentFolder } from "../crypto/encoding";
@@ -119,116 +118,113 @@ export function computeDiffRows(opts: ComputeDiffOptions): DiffRow[] {
     const local = localFiles[path];
     const remote = remoteFiles[path];
 
-    const localExists = Boolean(local);
-    const remoteExists = Boolean(remote);
-    const baseExists = Boolean(base);
-
     const isLocked =
       local?.lockState === "locked" ||
       remote?.lockState === "locked" ||
       base?.lockState === "locked";
     const lockScopeId = local?.lockScopeId ?? remote?.lockScopeId ?? base?.lockScopeId;
 
-    const localChanged = baseExists
-      ? !localExists ||
-        local!.contentHash !== base!.contentHash ||
-        local!.lockState !== base!.lockState ||
-        local!.lockScopeId !== base!.lockScopeId
-      : localExists;
+    const localChanged = base
+      ? !local ||
+        local.contentHash !== base.contentHash ||
+        local.lockState !== base.lockState ||
+        local.lockScopeId !== base.lockScopeId
+      : Boolean(local);
 
-    const remoteChanged = baseExists
-      ? !remoteExists ||
-        remote!.contentHash !== base!.contentHash ||
-        remote!.lockState !== base!.lockState ||
-        remote!.lockScopeId !== base!.lockScopeId
-      : remoteExists;
+    const remoteChanged = base
+      ? !remote ||
+        remote.contentHash !== base.contentHash ||
+        remote.lockState !== base.lockState ||
+        remote.lockScopeId !== base.lockScopeId
+      : Boolean(remote);
 
     // Identical on both local and remote right now -> no difference!
     if (
-      localExists &&
-      remoteExists &&
-      local!.contentHash === remote!.contentHash &&
-      local!.lockState === remote!.lockState &&
-      local!.lockScopeId === remote!.lockScopeId
+      local &&
+      remote &&
+      local.contentHash === remote.contentHash &&
+      local.lockState === remote.lockState &&
+      local.lockScopeId === remote.lockScopeId
     ) {
       continue;
     }
-    if (!localExists && !remoteExists) {
+    if (!local && !remote) {
       continue;
     }
 
     let changeType: ChangeType;
-    let localStatus = localExists ? "unchanged" : "missing";
-    let remoteStatus = remoteExists ? "unchanged" : "missing";
+    let localStatus = local ? "unchanged" : "missing";
+    let remoteStatus = remote ? "unchanged" : "missing";
     let requiresConfirmation = false;
     let confirmationReason: "deletion" | "large-replacement" | undefined;
 
     if (localChanged && remoteChanged) {
       changeType = "conflict";
-      localStatus = !localExists
+      localStatus = !local
         ? "deleted"
-        : !baseExists
+        : !base
           ? "added"
-          : local!.lockState !== base!.lockState
-            ? `lock:${local!.lockState}`
+          : local.lockState !== base.lockState
+            ? `lock:${local.lockState}`
             : "edited";
-      remoteStatus = !remoteExists
+      remoteStatus = !remote
         ? "deleted"
-        : !baseExists
+        : !base
           ? "added"
-          : remote!.lockState !== base!.lockState
-            ? `lock:${remote!.lockState}`
+          : remote.lockState !== base.lockState
+            ? `lock:${remote.lockState}`
             : "edited";
-      if (!remoteExists || !localExists) {
+      if (!remote || !local) {
         requiresConfirmation = true;
         confirmationReason = "deletion";
-      } else if (isLargeReplacement(local!.plainSize, remote!.plainSize)) {
+      } else if (isLargeReplacement(local.plainSize, remote.plainSize)) {
         requiresConfirmation = true;
         confirmationReason = "large-replacement";
       }
-    } else if (!baseExists && localExists && !remoteExists) {
+    } else if (!base && local && !remote) {
       changeType = "added";
       localStatus = "added";
       remoteStatus = "absent";
-    } else if (!baseExists && !localExists && remoteExists) {
+    } else if (!base && !local && remote) {
       changeType = "added";
       localStatus = "absent";
       remoteStatus = "added";
-    } else if (baseExists && !localExists && remoteExists) {
+    } else if (base && !local && remote) {
       changeType = "deleted";
       localStatus = "deleted";
       remoteStatus = "present";
       requiresConfirmation = true;
       confirmationReason = "deletion";
-    } else if (baseExists && localExists && !remoteExists) {
+    } else if (base && local && !remote) {
       changeType = "deleted";
       localStatus = "present";
       remoteStatus = "deleted";
       requiresConfirmation = true;
       confirmationReason = "deletion";
-    } else if (localChanged) {
+    } else if (localChanged && local) {
       const lockFlip =
-        baseExists &&
-        (local!.lockState !== base!.lockState || local!.lockScopeId !== base!.lockScopeId);
+        Boolean(base) &&
+        (local.lockState !== base?.lockState || local.lockScopeId !== base?.lockScopeId);
       changeType = lockFlip ? "lock-status-changed" : "edited";
-      localStatus = lockFlip ? `lock:${local!.lockState}` : "edited";
-      remoteStatus = baseExists && lockFlip ? `lock:${base!.lockState}` : "unchanged";
-    } else {
+      localStatus = lockFlip ? `lock:${local.lockState}` : "edited";
+      remoteStatus = base && lockFlip ? `lock:${base.lockState}` : "unchanged";
+    } else if (remote) {
       const lockFlip =
-        baseExists &&
-        (remote!.lockState !== base!.lockState || remote!.lockScopeId !== base!.lockScopeId);
+        Boolean(base) &&
+        (remote.lockState !== base?.lockState || remote.lockScopeId !== base?.lockScopeId);
       changeType = lockFlip ? "lock-status-changed" : "edited";
-      localStatus = baseExists && lockFlip ? `lock:${base!.lockState}` : "unchanged";
-      remoteStatus = lockFlip ? `lock:${remote!.lockState}` : "edited";
+      localStatus = base && lockFlip ? `lock:${base.lockState}` : "unchanged";
+      remoteStatus = lockFlip ? `lock:${remote.lockState}` : "edited";
       if (
         !lockFlip &&
-        localExists &&
-        remoteExists &&
-        isLargeReplacement(local!.plainSize, remote!.plainSize)
+        local &&
+        isLargeReplacement(local.plainSize, remote.plainSize)
       ) {
         requiresConfirmation = true;
         confirmationReason = "large-replacement";
       }
+    } else {
+      continue;
     }
 
     rows.push({
