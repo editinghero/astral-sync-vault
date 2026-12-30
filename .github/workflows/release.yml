@@ -2,8 +2,15 @@ name: Release
 
 on:
   push:
+    branches:
+      - main
     tags:
       - "*"
+  workflow_dispatch:
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 
 permissions:
   contents: write
@@ -12,16 +19,133 @@ permissions:
 
 jobs:
   build-and-release:
+    if: ${{ github.ref_type == 'tag' || (github.actor != 'github-actions[bot]' && !contains(github.event.head_commit.message, '[skip ci]')) }}
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
           node-version: "22"
           cache: "npm"
+
+      - name: Resolve release version
+        id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          if [ "$REF_TYPE" = "tag" ]; then
+            echo "version=${REF_NAME}" >> "$GITHUB_OUTPUT"
+            echo "bumped=false" >> "$GITHUB_OUTPUT"
+            echo "tag_exists=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          git fetch --tags --force
+          node <<'EOF'
+          const fs = require("node:fs");
+          const { execFileSync } = require("node:child_process");
+
+          const parseSemver = (v) => {
+            const m = /^(\d+)\.(\d+)\.(\d+)$/.exec(v.trim());
+            return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : null;
+          };
+          const cmpSemver = (a, b) => a[0] - b[0] || a[1] - b[1] || a[2] - b[2];
+          const fmt = (s) => `${s[0]}.${s[1]}.${s[2]}`;
+
+          const tagExists = (t) => {
+            try {
+              execFileSync("git", ["rev-parse", "--verify", "--quiet", `refs/tags/${t}`], { stdio: "ignore" });
+              return true;
+            } catch {
+              return false;
+            }
+          };
+          const releaseExists = (t) => {
+            try {
+              execFileSync("gh", ["release", "view", t], { stdio: "ignore" });
+              return true;
+            } catch {
+              return false;
+            }
+          };
+
+          const manifest = JSON.parse(fs.readFileSync("manifest.json", "utf8"));
+          const current = manifest.version;
+          const out = process.env.GITHUB_OUTPUT;
+
+          if (!tagExists(current) && !releaseExists(current)) {
+            fs.appendFileSync(out, `version=${current}\nbumped=false\ntag_exists=false\n`);
+            console.log(`Using un-released manifest version ${current}`);
+            process.exit(0);
+          }
+
+          let base = parseSemver(current);
+          if (!base) {
+            throw new Error(`manifest.json version "${current}" is not X.Y.Z semver`);
+          }
+          const tags = execFileSync("git", ["tag", "--list"], { encoding: "utf8" })
+            .split(/\r?\n/)
+            .map(parseSemver)
+            .filter(Boolean);
+          for (const t of tags) {
+            if (cmpSemver(t, base) > 0) base = t;
+          }
+
+          let next = [base[0], base[1], base[2] + 1];
+          while (tagExists(fmt(next)) || releaseExists(fmt(next))) {
+            next = [next[0], next[1], next[2] + 1];
+          }
+          const nextVersion = fmt(next);
+
+          manifest.version = nextVersion;
+          fs.writeFileSync("manifest.json", JSON.stringify(manifest, null, 2) + "\n");
+
+          const versions = JSON.parse(fs.readFileSync("versions.json", "utf8"));
+          versions[nextVersion] = manifest.minAppVersion;
+          fs.writeFileSync("versions.json", JSON.stringify(versions, null, 2) + "\n");
+
+          const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
+          pkg.version = nextVersion;
+          fs.writeFileSync("package.json", JSON.stringify(pkg, null, 2) + "\n");
+
+          const lock = JSON.parse(fs.readFileSync("package-lock.json", "utf8"));
+          lock.version = nextVersion;
+          if (lock.packages && lock.packages[""]) {
+            lock.packages[""].version = nextVersion;
+          }
+          fs.writeFileSync("package-lock.json", JSON.stringify(lock, null, 2) + "\n");
+
+          const esbuildCfg = fs.readFileSync("esbuild.config.mjs", "utf8");
+          const updatedEsbuild = esbuildCfg.replace(
+            /AstralSync v\d+\.\d+\.\d+/,
+            `AstralSync v${nextVersion}`,
+          );
+          if (updatedEsbuild === esbuildCfg) {
+            throw new Error("Could not locate AstralSync banner version in esbuild.config.mjs");
+          }
+          fs.writeFileSync("esbuild.config.mjs", updatedEsbuild);
+
+          const ghProviderPath = "src/sync/providers/github.ts";
+          const ghProvider = fs.readFileSync(ghProviderPath, "utf8");
+          const updatedGh = ghProvider.replace(
+            /"User-Agent": "AstralSync-Obsidian\/\d+\.\d+\.\d+"/,
+            `"User-Agent": "AstralSync-Obsidian/${nextVersion}"`,
+          );
+          if (updatedGh === ghProvider) {
+            throw new Error(`Could not locate User-Agent version in ${ghProviderPath}`);
+          }
+          fs.writeFileSync(ghProviderPath, updatedGh);
+
+          fs.appendFileSync(out, `version=${nextVersion}\nbumped=true\ntag_exists=false\n`);
+          console.log(`Bumped version ${current} -> ${nextVersion}`);
+          EOF
 
       - name: Install dependencies
         run: npm ci
@@ -38,6 +162,22 @@ jobs:
       - name: Run tests
         run: npm test
 
+      - name: Commit version bump and push tag
+        if: ${{ steps.version.outputs.tag_exists != 'true' }}
+        env:
+          TAG: ${{ steps.version.outputs.version }}
+          BUMPED: ${{ steps.version.outputs.bumped }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if [ "$BUMPED" = "true" ]; then
+            git add manifest.json versions.json package.json package-lock.json esbuild.config.mjs src/sync/providers/github.ts main.js
+            git commit -m "chore: release ${TAG} [skip ci]"
+            git push origin HEAD:main
+          fi
+          git tag "$TAG"
+          git push origin "refs/tags/${TAG}"
+
       - name: Attest build provenance
         uses: actions/attest-build-provenance@v2
         with:
@@ -49,7 +189,7 @@ jobs:
       - name: Create GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.version.outputs.version }}
         run: |
-          TAG="${GITHUB_REF_NAME}"
-          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --title "$TAG" --generate-notes
+          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --target "$TAG" --title "$TAG" --generate-notes
           gh release upload "$TAG" main.js manifest.json styles.css --clobber
