@@ -4,18 +4,12 @@ Encrypted backup and optional local locking for Obsidian (desktop and mobile). U
 
 > Status: early prototype. It has not had an independent security review. Test locking, syncing, restore, and offline recovery on a throwaway vault before using it for important notes.
 
-> mobile testest properly evey settings work and mobile layout is not broken pc still left to check
-> Ios not checked yet.
-
 ## Who It Is For (Example Use Cases)
 
 AstralSync is designed for **small vaults, journaling, and private notes** — not very large projects.
 
-- **200-300 MB journal or vault (phone + PC):** Keep notes, photos, and short videos etc **each individual file is under 15 MiB**. Keep your active vault **unlocked locally** for fast daily writing; AstralSync encrypts and backs everything up when you tap **Push**.
-
-- **Or Multi-vault workflow:** Keep separate vaults such as `2025`, `2026`, monthly, or weekly vaults. When you finish one and plan to close it for a long time, tap **Lock** to encrypt its files on disk while keeping your active daily vault unlocked for speed. *You can lock and unlock anytime*, though locking large vaults is slow on mobile (*like teasted with a 500mb vault takes 30sec on mid range mobile phone and 9sec on s22ultra*,) so avoid locking big vaults if you use them daily.
-
-  
+- **200-300 MB journal vault (phone + PC):** Keep notes, photos, and short videos together as long as **each individual file is under 15 MiB**. Keep your active vault **unlocked locally** for fast daily writing; AstralSync encrypts and backs everything up when you tap **Push**.
+- **Multi-vault workflow:** Keep separate vaults such as `2025`, `2026`, monthly, or weekly vaults. When you finish one and plan to close it for a long time, tap **Lock** to encrypt its files on disk while keeping your active daily vault unlocked for speed. You can lock and unlock anytime, though locking large vaults is slow on mobile, so avoid locking big vaults if you use them daily.
 - **Larger projects (PC / Windows only):** If you only use Windows/PC and do not sync to a phone, larger vaults are practical because PC encrypts and decrypts much faster than Android/iOS. The default **15 MiB per-file limit** still applies unless you raise it in Settings on Desktop.
 
 ## How It Works
@@ -52,7 +46,7 @@ Requests are sent only when you configure and use sync:
 - **GitHub:** `https://api.github.com`, `https://github.com/login/device/code`, `https://github.com/login/oauth/access_token`
 - **Google Drive:** `https://accounts.google.com/o/oauth2/v2/auth`, `https://oauth2.googleapis.com/token`, `https://www.googleapis.com/drive/v3`, `https://www.googleapis.com/upload/drive/v3` (`drive.file` scope)
 
-GitHub tokens are stored via Obsidian's Keychain (`SecretStorage`), not plaintext in `data.json`. Google Drive OAuth tokens are stored locally in plugin `data.json`. All credentials are excluded from sync payloads.
+GitHub and Google Drive tokens/secrets are stored via Obsidian's Keychain (`SecretStorage`), not plaintext in `data.json`, and all credentials are excluded from sync payloads.
 
 Flagged APIs used:
 - `vault.getFiles`: lists vault files for locking, export, and sync comparison.

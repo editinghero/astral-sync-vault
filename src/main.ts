@@ -496,6 +496,9 @@ export default class AstralSyncPlugin extends Plugin {
 
   private static readonly SECRET_GITHUB_TOKEN = "astralsync-github-token";
   private static readonly SECRET_GITHUB_REFRESH = "astralsync-github-refresh-token";
+  private static readonly SECRET_GDRIVE_CLIENT_SECRET = "astralsync-gdrive-client-secret";
+  private static readonly SECRET_GDRIVE_ACCESS_TOKEN = "astralsync-gdrive-access-token";
+  private static readonly SECRET_GDRIVE_REFRESH_TOKEN = "astralsync-gdrive-refresh-token";
 
   private readSecret(id: string): string {
     try {
@@ -564,7 +567,7 @@ export default class AstralSyncPlugin extends Plugin {
       };
     }
 
-    // Migrate any plaintext GitHub credentials out of data.json into Obsidian's encrypted SecretStorage.
+    // Migrate any plaintext GitHub and Google Drive credentials out of data.json into Obsidian's SecretStorage.
     let migrated = false;
     const gh = this.state.settings.github;
     if (gh.token) {
@@ -579,6 +582,25 @@ export default class AstralSyncPlugin extends Plugin {
     } else {
       gh.refreshToken = this.readSecret(AstralSyncPlugin.SECRET_GITHUB_REFRESH);
     }
+    const gd = this.state.settings.gdrive;
+    if (gd.clientSecret) {
+      this.writeSecret(AstralSyncPlugin.SECRET_GDRIVE_CLIENT_SECRET, gd.clientSecret);
+      migrated = true;
+    } else {
+      gd.clientSecret = this.readSecret(AstralSyncPlugin.SECRET_GDRIVE_CLIENT_SECRET);
+    }
+    if (gd.accessToken) {
+      this.writeSecret(AstralSyncPlugin.SECRET_GDRIVE_ACCESS_TOKEN, gd.accessToken);
+      migrated = true;
+    } else {
+      gd.accessToken = this.readSecret(AstralSyncPlugin.SECRET_GDRIVE_ACCESS_TOKEN);
+    }
+    if (gd.refreshToken) {
+      this.writeSecret(AstralSyncPlugin.SECRET_GDRIVE_REFRESH_TOKEN, gd.refreshToken);
+      migrated = true;
+    } else {
+      gd.refreshToken = this.readSecret(AstralSyncPlugin.SECRET_GDRIVE_REFRESH_TOKEN);
+    }
     if (migrated) {
       await this.savePluginState();
     }
@@ -588,9 +610,13 @@ export default class AstralSyncPlugin extends Plugin {
     this.state.locks = this.lockManager.getScopes();
     this.state.deletedScopeIds = this.lockManager.getDeletedScopeIds();
     const gh = this.state.settings.github;
+    const gd = this.state.settings.gdrive;
     this.writeSecret(AstralSyncPlugin.SECRET_GITHUB_TOKEN, gh.token);
     this.writeSecret(AstralSyncPlugin.SECRET_GITHUB_REFRESH, gh.refreshToken);
-    // Never write plaintext GitHub tokens into data.json.
+    this.writeSecret(AstralSyncPlugin.SECRET_GDRIVE_CLIENT_SECRET, gd.clientSecret);
+    this.writeSecret(AstralSyncPlugin.SECRET_GDRIVE_ACCESS_TOKEN, gd.accessToken);
+    this.writeSecret(AstralSyncPlugin.SECRET_GDRIVE_REFRESH_TOKEN, gd.refreshToken);
+    // Never write plaintext GitHub or Google Drive tokens/secrets into data.json.
     const sanitized: PersistedPluginState = {
       ...this.state,
       settings: {
@@ -598,6 +624,12 @@ export default class AstralSyncPlugin extends Plugin {
         github: {
           ...gh,
           token: "",
+          refreshToken: "",
+        },
+        gdrive: {
+          ...gd,
+          clientSecret: "",
+          accessToken: "",
           refreshToken: "",
         },
       },
