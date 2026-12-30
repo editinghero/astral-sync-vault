@@ -462,6 +462,7 @@ test("Google Drive OAuth PKCE, refresh rotation, full SyncEngine push/pull, resu
       base1 = m;
     },
     persistState: async () => undefined,
+    getConfigDir: () => ".obsidian",
     nowFn: () => now,
   });
   eng1.setProviders(gd1, null);
@@ -493,6 +494,7 @@ test("Google Drive OAuth PKCE, refresh rotation, full SyncEngine push/pull, resu
       base2 = m;
     },
     persistState: async () => undefined,
+    getConfigDir: () => ".obsidian",
     nowFn: () => now,
   });
   eng2.setProviders(gd2, null);
@@ -639,6 +641,7 @@ test("multi-chunk binary attachment locking, offline-decrypt CLI, binary merge p
     getBaseManifest: () => null,
     setBaseManifest: () => undefined,
     persistState: async () => undefined,
+    getConfigDir: () => ".obsidian",
   });
   eng.setProviders(gd, null);
   await gd.commitRevision({
@@ -698,6 +701,7 @@ test("multi-chunk binary attachment locking, offline-decrypt CLI, binary merge p
     getBaseManifest: () => null,
     setBaseManifest: () => undefined,
     persistState: async () => undefined,
+    getConfigDir: () => ".obsidian",
   });
   engHuge.setProviders(gd, null);
   await engHuge.initializeOrUnlockSyncKey("pw-huge");

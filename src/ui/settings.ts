@@ -1,4 +1,10 @@
-import { Notice, PluginSettingTab, Setting, type App } from "obsidian";
+import {
+  Notice,
+  PluginSettingTab,
+  type App,
+  type SettingDefinitionItem,
+  type SettingGroupItem,
+} from "obsidian";
 import type AstralSyncPlugin from "../main";
 import { benchmarkArgon2id } from "../crypto/envelope";
 import {
@@ -29,7 +35,8 @@ function extractAuthCode(input: string): string {
 export class AstralSyncSettingTab extends PluginSettingTab {
   private readonly plugin: AstralSyncPlugin;
   private pkceVerifier = "";
-  private pkceRedirect = "http://127.0.0.1:53682/callback";
+  private readonly pkceRedirect = "http://127.0.0.1:53682/callback";
+  private gdriveAuthCode = "";
   private ghRepos: Array<{ name: string; owner: string; fullName: string; defaultBranch: string }> = [];
 
   constructor(app: App, plugin: AstralSyncPlugin) {
@@ -37,487 +44,657 @@ export class AstralSyncSettingTab extends PluginSettingTab {
     this.plugin = plugin;
   }
 
-  override display(): void {
-    const { containerEl } = this;
-    containerEl.empty();
-    containerEl.addClass("astralsync-settings");
-    const body = containerEl.createDiv({ cls: "astralsync-settings-body" });
+  override getControlValue(key: string): unknown {
     const s = this.plugin.state.settings;
+    switch (key) {
+      case "deviceName":
+        return s.device.deviceName;
+      case "promptStartupMode":
+        return s.promptStartupMode;
+      case "idleLockMinutes":
+        return s.idleLockMinutes;
+      case "useSamePasswordForLocks":
+        return s.useSamePasswordForLocks;
+      case "primaryProvider":
+        return s.primaryProvider;
+      case "secondaryProvider":
+        return s.secondaryProvider;
+      case "github.authMethod":
+        return s.github.authMethod;
+      case "github.repoFullName": {
+        const cur = s.github.owner && s.github.repo ? `${s.github.owner}/${s.github.repo}` : "";
+        return cur && this.ghRepos.some((r) => r.fullName === cur) ? cur : "";
+      }
+      case "gdrive.clientId":
+        return s.gdrive.clientId;
+      case "kdf.memLimitMiB":
+        return Math.round(s.kdf.memLimit / 1048576);
+      case "kdf.opsLimit":
+        return s.kdf.opsLimit;
+      default:
+        return undefined;
+    }
+  }
 
-    new Setting(body).setName("AstralSync Settings").setHeading();
-
-    new Setting(body)
-      .setName("AstralSync Home")
-      .setDesc("Open the main screen for Push/Sync, Pull, Locks, and Backups.")
-      .addButton((b) =>
-        b
-          .setButtonText("Open Home")
-          .setCta()
-          .onClick(() => {
-            void this.plugin.openDashboard();
-          }),
-      );
-
-    // Essential general settings
-    new Setting(body)
-      .setName("Device name")
-      .setDesc("Shown when syncing between multiple devices.")
-      .addText((text) =>
-        text.setValue(s.device.deviceName).onChange(async (val) => {
-          s.device.deviceName = val.trim() || "Device";
+  override async setControlValue(key: string, value: unknown): Promise<void> {
+    const s = this.plugin.state.settings;
+    switch (key) {
+      case "deviceName":
+        s.device.deviceName = String(value ?? "").trim() || "Device";
+        await this.plugin.savePluginState();
+        break;
+      case "promptStartupMode":
+        s.promptStartupMode = Boolean(value);
+        await this.plugin.savePluginState();
+        break;
+      case "idleLockMinutes":
+        s.idleLockMinutes = Math.max(0, Math.floor(Number(value) || 0));
+        await this.plugin.savePluginState();
+        break;
+      case "useSamePasswordForLocks":
+        s.useSamePasswordForLocks = Boolean(value);
+        await this.plugin.savePluginState();
+        break;
+      case "primaryProvider":
+        s.primaryProvider = value as "github" | "gdrive" | "none";
+        await this.plugin.savePluginState();
+        this.plugin.rebuildProviders();
+        this.update();
+        break;
+      case "secondaryProvider":
+        s.secondaryProvider = value as "github" | "gdrive" | "none";
+        await this.plugin.savePluginState();
+        this.plugin.rebuildProviders();
+        this.update();
+        break;
+      case "github.authMethod":
+        s.github.authMethod = value as "pat" | "device-flow";
+        await this.plugin.savePluginState();
+        this.update();
+        break;
+      case "github.repoFullName": {
+        const picked = this.ghRepos.find((r) => r.fullName === value);
+        if (picked) {
+          s.github.owner = picked.owner;
+          s.github.repo = picked.name;
+          s.github.branch = picked.defaultBranch;
           await this.plugin.savePluginState();
-        }),
-      );
+          this.plugin.rebuildProviders();
+        }
+        break;
+      }
+      case "gdrive.clientId":
+        s.gdrive.clientId = String(value ?? "").trim();
+        await this.plugin.savePluginState();
+        break;
+      case "kdf.memLimitMiB":
+        s.kdf.memLimit = Math.max(8, Math.floor(Number(value) || 64)) * 1048576;
+        await this.plugin.savePluginState();
+        break;
+      case "kdf.opsLimit":
+        s.kdf.opsLimit = Math.max(1, Math.floor(Number(value) || 3));
+        await this.plugin.savePluginState();
+        break;
+    }
+  }
 
-    new Setting(body)
-      .setName("Ask mode on startup")
-      .setDesc("Show Edit, Pull, and Read-only picker each time Obsidian opens.")
-      .addToggle((t) =>
-        t.setValue(s.promptStartupMode).onChange(async (val) => {
-          s.promptStartupMode = val;
-          await this.plugin.savePluginState();
-        }),
-      );
+  private async loadGitHubRepos(): Promise<void> {
+    const s = this.plugin.state.settings;
+    const gh = new GitHubSyncProvider(
+      () => s.github,
+      this.plugin.httpClient,
+      undefined,
+      () => this.plugin.savePluginState(),
+    );
+    const info = await gh.fetchUserAndRepos();
+    this.ghRepos = info.repos;
+    if (!s.github.repo && info.repos.length > 0) {
+      s.github.owner = info.repos[0].owner;
+      s.github.repo = info.repos[0].name;
+      s.github.branch = info.repos[0].defaultBranch;
+    }
+    await this.plugin.savePluginState();
+    this.plugin.rebuildProviders();
+  }
 
-    new Setting(body)
-      .setName("Backup encryption")
-      .setDesc(
-        s.encryptedBackup === false
-          ? "Not encrypted (no launch password). You can still mark specific notes/folders as LOCKED."
-          : "Encrypted (recommended for general notes/journals up to 15 MiB per file; large files/databases cannot be encrypted safely on mobile).",
-      )
-      .addButton((b) =>
-        b.setButtonText("Change in Setup").onClick(() => {
-          this.plugin.openSetupWizard();
-        }),
-      );
+  override getSettingDefinitions(): SettingDefinitionItem[] {
+    const s = this.plugin.state.settings;
+    const items: SettingDefinitionItem[] = [];
 
-    new Setting(body)
-      .setName("Auto-lock when idle (minutes)")
-      .setDesc("Set 0 to disable. Closing Obsidian locks everything.")
-      .addText((t) =>
-        t.setValue(String(s.idleLockMinutes)).onChange(async (val) => {
-          s.idleLockMinutes = Math.max(0, Math.floor(Number(val) || 0));
-          await this.plugin.savePluginState();
-        }),
-      );
+    items.push({
+      type: "group",
+      heading: "General",
+      items: [
+        {
+          name: "Home",
+          desc: "Open the main screen for Push/Sync, Pull, Locks, and Backups.",
+          render: (setting) => {
+            setting.addButton((b) =>
+              b
+                .setButtonText("Open Home")
+                .setCta()
+                .onClick(() => {
+                  void this.plugin.openDashboard();
+                }),
+            );
+          },
+        },
+        {
+          name: "Device name",
+          desc: "Shown when syncing between multiple devices.",
+          control: {
+            type: "text",
+            key: "deviceName",
+            defaultValue: "Device",
+          },
+        },
+        {
+          name: "Ask mode on startup",
+          desc: "Show Edit, Pull, and Read-only picker each time Obsidian opens.",
+          control: {
+            type: "toggle",
+            key: "promptStartupMode",
+            defaultValue: true,
+          },
+        },
+        {
+          name: "Backup encryption",
+          desc:
+            s.encryptedBackup === false
+              ? "Not encrypted (no launch password). You can still mark specific notes/folders as LOCKED."
+              : "Encrypted (recommended for general notes/journals up to 15 MiB per file; large files/databases cannot be encrypted safely on mobile).",
+          render: (setting) => {
+            setting.addButton((b) =>
+              b.setButtonText("Change in Setup").onClick(() => {
+                this.plugin.openSetupWizard();
+              }),
+            );
+          },
+        },
+        {
+          name: "Auto-lock when idle (minutes)",
+          desc: "Set 0 to disable. Closing Obsidian locks everything.",
+          control: {
+            type: "number",
+            key: "idleLockMinutes",
+            defaultValue: 10,
+            min: 0,
+            step: 1,
+          },
+        },
+        {
+          name: "Use same password for sync and default locks",
+          desc: "Custom passwords can still be chosen per note or folder.",
+          control: {
+            type: "toggle",
+            key: "useSamePasswordForLocks",
+            defaultValue: true,
+          },
+        },
+      ],
+    });
 
-    new Setting(body)
-      .setName("Use same password for sync and default locks")
-      .setDesc("Custom passwords can still be chosen per note or folder.")
-      .addToggle((t) =>
-        t.setValue(s.useSamePasswordForLocks).onChange(async (val) => {
-          s.useSamePasswordForLocks = val;
-          await this.plugin.savePluginState();
-        }),
-      );
+    items.push({
+      type: "group",
+      heading: "Sync provider",
+      items: [
+        {
+          name: "Primary provider",
+          control: {
+            type: "dropdown",
+            key: "primaryProvider",
+            options: {
+              github: "GitHub (manual Push)",
+              gdrive: "Google Drive (auto Sync)",
+              none: "Local only",
+            },
+            defaultValue: "github",
+          },
+        },
+        {
+          name: "Backup provider (optional, one-way)",
+          control: {
+            type: "dropdown",
+            key: "secondaryProvider",
+            options: {
+              none: "None",
+              gdrive: "Google Drive",
+              github: "GitHub",
+            },
+            defaultValue: "none",
+          },
+        },
+      ],
+    });
 
-    // Sync Provider
-    new Setting(body).setName("Sync Provider").setHeading();
-    new Setting(body)
-      .setName("Primary provider")
-      .addDropdown((dd) =>
-        dd
-          .addOption("github", "GitHub (manual Push)")
-          .addOption("gdrive", "Google Drive (auto Sync)")
-          .addOption("none", "Local only")
-          .setValue(s.primaryProvider)
-          .onChange(async (val) => {
-            s.primaryProvider = val as "github" | "gdrive" | "none";
-            await this.plugin.savePluginState();
-            this.plugin.rebuildProviders();
-            this.display();
-          }),
-      );
-
-    new Setting(body)
-      .setName("Backup provider (optional, one-way)")
-      .addDropdown((dd) =>
-        dd
-          .addOption("none", "None")
-          .addOption("gdrive", "Google Drive")
-          .addOption("github", "GitHub")
-          .setValue(s.secondaryProvider)
-          .onChange(async (val) => {
-            s.secondaryProvider = val as "github" | "gdrive" | "none";
-            await this.plugin.savePluginState();
-            this.plugin.rebuildProviders();
-            this.display();
-          }),
-      );
-
-    // GitHub (asks only required fields; owner/username auto-detected!)
     if (s.primaryProvider === "github" || s.secondaryProvider === "github") {
-      new Setting(body).setName("GitHub").setHeading();
-
       const ghDesc = s.github.token
         ? `Connected${s.github.connectedUser ? ` as @${s.github.connectedUser}` : ""}${s.github.repo ? ` | repo: ${s.github.repo}` : ""}`
         : "Not connected";
 
-      new Setting(body)
-        .setName("Sign-in method")
-        .setDesc(ghDesc)
-        .addDropdown((dd) =>
-          dd
-            .addOption("pat", "Fine-grained token (PAT)")
-            .addOption("device-flow", "GitHub App Login")
-            .setValue(s.github.authMethod)
-            .onChange(async (val) => {
-              s.github.authMethod = val as "pat" | "device-flow";
-              await this.plugin.savePluginState();
-              this.display();
-            }),
-        );
-
-      const loadRepos = async () => {
-        const gh = new GitHubSyncProvider(
-          () => s.github,
-          this.plugin.httpClient,
-          undefined,
-          () => this.plugin.savePluginState(),
-        );
-        const info = await gh.fetchUserAndRepos();
-        this.ghRepos = info.repos;
-        if (!s.github.repo && info.repos.length > 0) {
-          s.github.owner = info.repos[0].owner;
-          s.github.repo = info.repos[0].name;
-          s.github.branch = info.repos[0].defaultBranch;
-        }
-        await this.plugin.savePluginState();
-        this.plugin.rebuildProviders();
-      };
+      const ghItems: SettingGroupItem[] = [
+        {
+          name: "Sign-in method",
+          desc: ghDesc,
+          control: {
+            type: "dropdown",
+            key: "github.authMethod",
+            options: {
+              pat: "Fine-grained token (PAT)",
+              "device-flow": "GitHub App Login",
+            },
+            defaultValue: "pat",
+          },
+        },
+      ];
 
       if (s.github.authMethod === "pat") {
-        new Setting(body)
-          .setName("Token")
-          .setDesc("Paste your GitHub token. Username and repos are detected automatically.")
-          .addText((t) => {
-            t.inputEl.type = "password";
-            t.setValue(s.github.token).onChange(async (val) => {
-              s.github.token = val.trim();
-              s.github.refreshToken = "";
-              s.github.tokenExpiresAt = 0;
-              await this.plugin.savePluginState();
-            });
-          })
-          .addButton((b) =>
-            b
-              .setButtonText("Connect")
-              .setCta()
-              .onClick(async () => {
-                if (this.plugin.syncEngine.getStartupMode() === "read-only") {
-                  new Notice("Switch to Edit mode to connect.");
-                  return;
-                }
-                try {
-                  await loadRepos();
-                  new Notice(`Connected as @${s.github.connectedUser}.`);
-                  this.display();
-                } catch (err) {
-                  new Notice(`Failed: ${err instanceof Error ? err.message : String(err)}`);
-                }
-              }),
-          );
-      } else {
-        new Setting(body)
-          .setName("GitHub App Client ID")
-          .addText((t) =>
-            t.setPlaceholder("Iv23li...").setValue(s.github.clientId).onChange(async (val) => {
-              s.github.clientId = val.trim();
-              await this.plugin.savePluginState();
-            }),
-          )
-          .addButton((b) =>
-            b
-              .setButtonText("Sign in")
-              .setCta()
-              .onClick(() => {
-                if (this.plugin.syncEngine.getStartupMode() === "read-only") {
-                  new Notice("Switch to Edit mode to sign in.");
-                  return;
-                }
-                if (!s.github.clientId.trim()) {
-                  new Notice("Enter Client ID first.");
-                  return;
-                }
-                new GitHubDeviceLoginModal(this.app, {
-                  http: this.plugin.httpClient,
-                  clientId: s.github.clientId,
-                  onAuthorized: async (tokens) => {
-                    s.github.token = tokens.accessToken;
-                    s.github.refreshToken = tokens.refreshToken;
-                    s.github.tokenExpiresAt = tokens.expiresAt;
-                    await this.plugin.savePluginState();
-                    try {
-                      await loadRepos();
-                      new Notice(`Signed in as @${s.github.connectedUser}.`);
-                    } catch {
-                      new Notice("Signed in.");
+        ghItems.push({
+          name: "Token",
+          desc: "Paste your GitHub token. Username and repos are detected automatically.",
+          render: (setting) => {
+            setting
+              .addText((t) => {
+                t.inputEl.type = "password";
+                t.setValue(s.github.token).onChange(async (val) => {
+                  s.github.token = val.trim();
+                  s.github.refreshToken = "";
+                  s.github.tokenExpiresAt = 0;
+                  await this.plugin.savePluginState();
+                });
+              })
+              .addButton((b) =>
+                b
+                  .setButtonText("Connect")
+                  .setCta()
+                  .onClick(async () => {
+                    if (this.plugin.syncEngine.getStartupMode() === "read-only") {
+                      new Notice("Switch to Edit mode to connect.");
+                      return;
                     }
-                    this.display();
-                  },
-                }).open();
-              }),
-          );
+                    try {
+                      await this.loadGitHubRepos();
+                      new Notice(`Connected as @${s.github.connectedUser}.`);
+                      this.update();
+                    } catch (err) {
+                      new Notice(`Failed: ${err instanceof Error ? err.message : String(err)}`);
+                    }
+                  }),
+              );
+          },
+        });
+      } else {
+        ghItems.push({
+          name: "GitHub App Client ID",
+          render: (setting) => {
+            setting
+              .addText((t) =>
+                t.setPlaceholder("Iv23li...").setValue(s.github.clientId).onChange(async (val) => {
+                  s.github.clientId = val.trim();
+                  await this.plugin.savePluginState();
+                }),
+              )
+              .addButton((b) =>
+                b
+                  .setButtonText("Sign in")
+                  .setCta()
+                  .onClick(() => {
+                    if (this.plugin.syncEngine.getStartupMode() === "read-only") {
+                      new Notice("Switch to Edit mode to sign in.");
+                      return;
+                    }
+                    if (!s.github.clientId.trim()) {
+                      new Notice("Enter Client ID first.");
+                      return;
+                    }
+                    new GitHubDeviceLoginModal(this.app, {
+                      http: this.plugin.httpClient,
+                      clientId: s.github.clientId,
+                      onAuthorized: async (tokens) => {
+                        s.github.token = tokens.accessToken;
+                        s.github.refreshToken = tokens.refreshToken;
+                        s.github.tokenExpiresAt = tokens.expiresAt;
+                        await this.plugin.savePluginState();
+                        try {
+                          await this.loadGitHubRepos();
+                          new Notice(`Signed in as @${s.github.connectedUser}.`);
+                        } catch {
+                          new Notice("Signed in.");
+                        }
+                        this.update();
+                      },
+                    }).open();
+                  }),
+              );
+          },
+        });
       }
 
       if (s.github.token) {
         if (this.ghRepos.length > 0) {
-          new Setting(body)
-            .setName("Private repository")
-            .addDropdown((dd) => {
-              for (const r of this.ghRepos) dd.addOption(r.fullName, r.fullName);
-              const cur = s.github.owner && s.github.repo ? `${s.github.owner}/${s.github.repo}` : "";
-              if (cur && this.ghRepos.some((r) => r.fullName === cur)) dd.setValue(cur);
-              dd.onChange(async (val) => {
-                const picked = this.ghRepos.find((r) => r.fullName === val);
-                if (picked) {
-                  s.github.owner = picked.owner;
-                  s.github.repo = picked.name;
-                  s.github.branch = picked.defaultBranch;
-                  await this.plugin.savePluginState();
-                  this.plugin.rebuildProviders();
-                }
-              });
-            });
+          const options: Record<string, string> = {};
+          for (const r of this.ghRepos) options[r.fullName] = r.fullName;
+          ghItems.push({
+            name: "Private repository",
+            control: {
+              type: "dropdown",
+              key: "github.repoFullName",
+              options,
+            },
+          });
         } else {
-          new Setting(body)
-            .setName("Private repository name")
-            .addText((t) =>
-              t.setPlaceholder("astralsync-vault").setValue(s.github.repo).onChange(async (val) => {
-                s.github.repo = val.trim();
-                await this.plugin.savePluginState();
-                this.plugin.rebuildProviders();
-              }),
-            )
-            .addButton((b) =>
-              b.setButtonText("Load repos").onClick(async () => {
-                try {
-                  await loadRepos();
-                  this.display();
-                } catch (err) {
-                  new Notice(`Failed: ${err instanceof Error ? err.message : String(err)}`);
-                }
-              }),
-            );
+          ghItems.push({
+            name: "Private repository name",
+            render: (setting) => {
+              setting
+                .addText((t) =>
+                  t.setPlaceholder("astralsync-vault").setValue(s.github.repo).onChange(async (val) => {
+                    s.github.repo = val.trim();
+                    await this.plugin.savePluginState();
+                    this.plugin.rebuildProviders();
+                  }),
+                )
+                .addButton((b) =>
+                  b.setButtonText("Load repos").onClick(async () => {
+                    try {
+                      await this.loadGitHubRepos();
+                      this.update();
+                    } catch (err) {
+                      new Notice(`Failed: ${err instanceof Error ? err.message : String(err)}`);
+                    }
+                  }),
+                );
+            },
+          });
         }
 
-        new Setting(body)
-          .setName("Commit history limit")
-          .setDesc("Default 7. Set 0 to keep all commits forever. Trimming is not secure erasure.")
-          .addText((t) =>
-            t.setValue(String(s.github.keepLastNCommits)).onChange(async (val) => {
-              const parsed = Math.floor(Number(val));
-              s.github.keepLastNCommits = Number.isFinite(parsed) && parsed >= 0 ? parsed : 7;
-              await this.plugin.savePluginState();
-            }),
-          )
-          .addButton((b) =>
-            b.setButtonText("Trim now").onClick(async () => {
-              await this.plugin.trimGitHubHistory();
-            }),
-          );
+        ghItems.push({
+          name: "Commit history limit",
+          desc: "Default 7. Set 0 to keep all commits forever. Trimming is not secure erasure.",
+          render: (setting) => {
+            setting
+              .addText((t) =>
+                t.setValue(String(s.github.keepLastNCommits)).onChange(async (val) => {
+                  const parsed = Math.floor(Number(val));
+                  s.github.keepLastNCommits = Number.isFinite(parsed) && parsed >= 0 ? parsed : 7;
+                  await this.plugin.savePluginState();
+                }),
+              )
+              .addButton((b) =>
+                b.setButtonText("Trim now").onClick(async () => {
+                  await this.plugin.trimGitHubHistory();
+                }),
+              );
+          },
+        });
 
-        new Setting(body)
-          .setName("Account actions")
-          .addButton((b) =>
-            b.setButtonText("Restore commit").onClick(() => {
-              void this.plugin.openCommitRecoveryPicker();
-            }),
-          )
-          .addButton((b) =>
-            b.setButtonText("Disconnect").onClick(async () => {
-              s.github.token = "";
-              s.github.refreshToken = "";
-              s.github.tokenExpiresAt = 0;
-              s.github.connectedUser = "";
-              await this.plugin.savePluginState();
-              this.plugin.rebuildProviders();
-              this.ghRepos = [];
-              this.display();
-            }),
-          );
+        ghItems.push({
+          name: "Account actions",
+          render: (setting) => {
+            setting
+              .addButton((b) =>
+                b.setButtonText("Restore commit").onClick(() => {
+                  void this.plugin.openCommitRecoveryPicker();
+                }),
+              )
+              .addButton((b) =>
+                b.setButtonText("Disconnect").onClick(async () => {
+                  s.github.token = "";
+                  s.github.refreshToken = "";
+                  s.github.tokenExpiresAt = 0;
+                  s.github.connectedUser = "";
+                  await this.plugin.savePluginState();
+                  this.plugin.rebuildProviders();
+                  this.ghRepos = [];
+                  this.update();
+                }),
+              );
+          },
+        });
       }
+
+      items.push({
+        type: "group",
+        heading: "GitHub",
+        items: ghItems,
+      });
     }
 
-    // Google Drive
     if (s.primaryProvider === "gdrive" || s.secondaryProvider === "gdrive") {
-      new Setting(body).setName("Google Drive (drive.file)").setHeading();
-      const gdDesc = s.gdrive.refreshToken || s.gdrive.accessToken
-        ? "Connected (uses AstralSyncVault folder)."
-        : "Not connected.";
-      new Setting(body)
-        .setName("OAuth Client ID")
-        .setDesc(gdDesc)
-        .addText((t) =>
-          t.setPlaceholder("123456...apps.googleusercontent.com").setValue(s.gdrive.clientId).onChange(async (val) => {
-            s.gdrive.clientId = val.trim();
-            await this.plugin.savePluginState();
-          }),
-        );
-      new Setting(body)
-        .setName("OAuth Client Secret (optional)")
-        .setDesc("Required by Google for Desktop App OAuth clients.")
-        .addText((t) => {
-          t.inputEl.type = "password";
-          t.setPlaceholder("GOCSPX-...").setValue(s.gdrive.clientSecret).onChange(async (val) => {
-            s.gdrive.clientSecret = val.trim();
-            await this.plugin.savePluginState();
-          });
-        });
-      let authCodeInput = "";
-      new Setting(body)
-        .setName("Connect Google Drive")
-        .setDesc("Browser may show 'can't be reached' at 127.0.0.1:53682 after login; copy the full URL from the address bar.")
-        .addButton((b) =>
-          b.setButtonText("Get login URL").onClick(async () => {
-            if (!s.gdrive.clientId) {
-              new Notice("Enter OAuth Client ID first.");
-              return;
-            }
-            const pkce = await generatePkcePair();
-            this.pkceVerifier = pkce.codeVerifier;
-            const url = buildGoogleOAuthUrl({
-              clientId: s.gdrive.clientId,
-              redirectUri: this.pkceRedirect,
-              codeChallenge: pkce.codeChallenge,
-              state: "astralsync",
+      const gdDesc =
+        s.gdrive.refreshToken || s.gdrive.accessToken
+          ? "Connected (uses AstralSyncVault folder)."
+          : "Not connected.";
+
+      const gdItems: SettingGroupItem[] = [
+        {
+          name: "OAuth Client ID",
+          desc: gdDesc,
+          control: {
+            type: "text",
+            key: "gdrive.clientId",
+            placeholder: "123456...apps.googleusercontent.com",
+          },
+        },
+        {
+          name: "OAuth Client Secret (optional)",
+          desc: "Required by Google for Desktop App OAuth clients.",
+          render: (setting) => {
+            setting.addText((t) => {
+              t.inputEl.type = "password";
+              t.setPlaceholder("GOCSPX-...").setValue(s.gdrive.clientSecret).onChange(async (val) => {
+                s.gdrive.clientSecret = val.trim();
+                await this.plugin.savePluginState();
+              });
             });
-            await navigator.clipboard?.writeText(url).catch(() => undefined);
-            window.open(url, "_blank");
-            new Notice("Login URL opened and copied.");
-          }),
-        );
-      new Setting(body)
-        .setName("Authorization code or redirect URL")
-        .addText((t) =>
-          t.setPlaceholder("Paste code or full URL").onChange((v) => {
-            authCodeInput = v.trim();
-          }),
-        )
-        .addButton((b) =>
-          b
-            .setButtonText("Save")
-            .setCta()
-            .onClick(async () => {
-              try {
-                const code = extractAuthCode(authCodeInput);
-                if (!code || !this.pkceVerifier) {
-                  new Notice("Tap Get login URL first.");
+          },
+        },
+        {
+          name: "Connect Google Drive",
+          desc: "Browser may show 'can't be reached' at 127.0.0.1:53682 after login; copy the full URL from the address bar.",
+          render: (setting) => {
+            setting.addButton((b) =>
+              b.setButtonText("Get login URL").onClick(async () => {
+                if (!s.gdrive.clientId) {
+                  new Notice("Enter OAuth Client ID first.");
                   return;
                 }
-                const tokens = await exchangeGoogleOAuthCode(this.plugin.httpClient, {
+                const pkce = await generatePkcePair();
+                this.pkceVerifier = pkce.codeVerifier;
+                const url = buildGoogleOAuthUrl({
                   clientId: s.gdrive.clientId,
-                  clientSecret: s.gdrive.clientSecret || undefined,
-                  code,
                   redirectUri: this.pkceRedirect,
-                  codeVerifier: this.pkceVerifier,
+                  codeChallenge: pkce.codeChallenge,
+                  state: "astralsync",
                 });
-                s.gdrive.accessToken = tokens.accessToken;
-                if (tokens.refreshToken) s.gdrive.refreshToken = tokens.refreshToken;
-                s.gdrive.tokenExpiresAt = tokens.expiresAt;
-                await this.plugin.savePluginState();
-                this.plugin.rebuildProviders();
-                new Notice("Google Drive connected.");
-                this.display();
-              } catch (err) {
-                new Notice(`OAuth failed: ${err instanceof Error ? err.message : String(err)}`);
-              }
-            }),
-        );
+                await navigator.clipboard?.writeText(url).catch(() => undefined);
+                window.open(url, "_blank");
+                new Notice("Login URL opened and copied.");
+              }),
+            );
+          },
+        },
+        {
+          name: "Authorization code or redirect URL",
+          render: (setting) => {
+            setting
+              .addText((t) =>
+                t
+                  .setPlaceholder("Paste code or full URL")
+                  .setValue(this.gdriveAuthCode)
+                  .onChange((v) => {
+                    this.gdriveAuthCode = v.trim();
+                  }),
+              )
+              .addButton((b) =>
+                b
+                  .setButtonText("Save")
+                  .setCta()
+                  .onClick(async () => {
+                    try {
+                      const code = extractAuthCode(this.gdriveAuthCode);
+                      if (!code || !this.pkceVerifier) {
+                        new Notice("Tap Get login URL first.");
+                        return;
+                      }
+                      const tokens = await exchangeGoogleOAuthCode(this.plugin.httpClient, {
+                        clientId: s.gdrive.clientId,
+                        clientSecret: s.gdrive.clientSecret || undefined,
+                        code,
+                        redirectUri: this.pkceRedirect,
+                        codeVerifier: this.pkceVerifier,
+                      });
+                      s.gdrive.accessToken = tokens.accessToken;
+                      if (tokens.refreshToken) s.gdrive.refreshToken = tokens.refreshToken;
+                      s.gdrive.tokenExpiresAt = tokens.expiresAt;
+                      this.gdriveAuthCode = "";
+                      await this.plugin.savePluginState();
+                      this.plugin.rebuildProviders();
+                      new Notice("Google Drive connected.");
+                      this.update();
+                    } catch (err) {
+                      new Notice(`OAuth failed: ${err instanceof Error ? err.message : String(err)}`);
+                    }
+                  }),
+              );
+          },
+        },
+      ];
 
       if (s.gdrive.refreshToken || s.gdrive.accessToken) {
-        new Setting(body)
-          .setName("Account actions")
-          .addButton((b) =>
-            b.setButtonText("Test").onClick(async () => {
-              try {
-                const gd = new GoogleDriveSyncProvider(
-                  () => s.gdrive,
-                  () => this.plugin.savePluginState(),
-                  this.plugin.httpClient,
-                );
-                await gd.testConnection();
-                new Notice("Google Drive connection OK.");
-              } catch (err) {
-                new Notice(`Drive test failed: ${err instanceof Error ? err.message : String(err)}`);
-              }
-            }),
-          )
-          .addButton((b) =>
-            b.setButtonText("Disconnect").onClick(async () => {
-              s.gdrive.accessToken = "";
-              s.gdrive.refreshToken = "";
-              s.gdrive.tokenExpiresAt = 0;
-              s.gdrive.rootFolderId = "";
-              s.gdrive.startPageToken = "";
-              await this.plugin.savePluginState();
-              this.plugin.rebuildProviders();
-              this.display();
-            }),
-          );
+        gdItems.push({
+          name: "Account actions",
+          render: (setting) => {
+            setting
+              .addButton((b) =>
+                b.setButtonText("Test").onClick(async () => {
+                  try {
+                    const gd = new GoogleDriveSyncProvider(
+                      () => s.gdrive,
+                      () => this.plugin.savePluginState(),
+                      this.plugin.httpClient,
+                    );
+                    await gd.testConnection();
+                    new Notice("Google Drive connection OK.");
+                  } catch (err) {
+                    new Notice(`Drive test failed: ${err instanceof Error ? err.message : String(err)}`);
+                  }
+                }),
+              )
+              .addButton((b) =>
+                b.setButtonText("Disconnect").onClick(async () => {
+                  s.gdrive.accessToken = "";
+                  s.gdrive.refreshToken = "";
+                  s.gdrive.tokenExpiresAt = 0;
+                  s.gdrive.rootFolderId = "";
+                  s.gdrive.startPageToken = "";
+                  await this.plugin.savePluginState();
+                  this.plugin.rebuildProviders();
+                  this.update();
+                }),
+              );
+          },
+        });
       }
+
+      items.push({
+        type: "group",
+        heading: "Google Drive (drive.file)",
+        items: gdItems,
+      });
     }
 
-    // Actions & Warnings
-    new Setting(body).setName("Backup & Help").setHeading();
-    new Setting(body)
-      .setName("Export backup")
-      .setDesc("Save one offline-decryptable .asexport archive.")
-      .addButton((b) =>
-        b.setButtonText("Export").onClick(async () => {
-          await this.plugin.runEncryptedExport();
-        }),
-      );
-    new Setting(body)
-      .setName("Setup wizard")
-      .setDesc("Re-run first-time sync and password setup.")
-      .addButton((b) =>
-        b.setButtonText("Open").onClick(() => {
-          this.plugin.openSetupWizard();
-        }),
-      );
-    new Setting(body)
-      .setName("Guide and warnings")
-      .addButton((b) =>
-        b.setButtonText("Guide").onClick(() => {
-          this.plugin.openGuideModal();
-        }),
-      )
-      .addButton((b) =>
-        b.setButtonText("Warnings").onClick(() => {
-          new WarningsModal(this.app).open();
-        }),
-      );
+    items.push({
+      type: "group",
+      heading: "Backup & Help",
+      items: [
+        {
+          name: "Export backup",
+          desc: "Save one offline-decryptable .asexport archive.",
+          render: (setting) => {
+            setting.addButton((b) =>
+              b.setButtonText("Export").onClick(async () => {
+                await this.plugin.runEncryptedExport();
+              }),
+            );
+          },
+        },
+        {
+          name: "Setup wizard",
+          desc: "Re-run first-time sync and password setup.",
+          render: (setting) => {
+            setting.addButton((b) =>
+              b.setButtonText("Open").onClick(() => {
+                this.plugin.openSetupWizard();
+              }),
+            );
+          },
+        },
+        {
+          name: "Guide and warnings",
+          render: (setting) => {
+            setting
+              .addButton((b) =>
+                b.setButtonText("Guide").onClick(() => {
+                  this.plugin.openGuideModal();
+                }),
+              )
+              .addButton((b) =>
+                b.setButtonText("Warnings").onClick(() => {
+                  new WarningsModal(this.app).open();
+                }),
+              );
+          },
+        },
+      ],
+    });
 
-    // Collapsed Advanced section (keeps normal Settings minimal!)
-    const adv = body.createEl("details", { cls: "astralsync-group astralsync-mt" });
-    adv.createEl("summary", { text: "Advanced" });
-    new Setting(adv)
-      .setName("Argon2id memory (MiB)")
-      .setDesc("Default 64 MiB.")
-      .addText((t) =>
-        t.setValue(String(Math.round(s.kdf.memLimit / 1048576))).onChange(async (val) => {
-          s.kdf.memLimit = Math.max(8, Math.floor(Number(val) || 64)) * 1048576;
-          await this.plugin.savePluginState();
-        }),
-      );
-    new Setting(adv)
-      .setName("Argon2id rounds")
-      .setDesc("Default 3.")
-      .addText((t) =>
-        t.setValue(String(s.kdf.opsLimit)).onChange(async (val) => {
-          s.kdf.opsLimit = Math.max(1, Math.floor(Number(val) || 3));
-          await this.plugin.savePluginState();
-        }),
-      );
-    new Setting(adv)
-      .setName("Unlock speed test")
-      .addButton((b) =>
-        b.setButtonText("Run").onClick(async () => {
-          const res = await benchmarkArgon2id(s.kdf.opsLimit, s.kdf.memLimit);
-          new Notice(`${res.durationMs.toFixed(0)} ms`);
-        }),
-      );
+    items.push({
+      type: "page",
+      name: "Advanced",
+      desc: "Argon2id key derivation parameters and unlock speed test.",
+      items: [
+        {
+          type: "group",
+          items: [
+            {
+              name: "Argon2id memory (MiB)",
+              desc: "Default 64 MiB.",
+              control: {
+                type: "number",
+                key: "kdf.memLimitMiB",
+                defaultValue: 64,
+                min: 8,
+                step: 1,
+              },
+            },
+            {
+              name: "Argon2id rounds",
+              desc: "Default 3.",
+              control: {
+                type: "number",
+                key: "kdf.opsLimit",
+                defaultValue: 3,
+                min: 1,
+                step: 1,
+              },
+            },
+            {
+              name: "Unlock speed test",
+              render: (setting) => {
+                setting.addButton((b) =>
+                  b.setButtonText("Run").onClick(async () => {
+                    const res = await benchmarkArgon2id(s.kdf.opsLimit, s.kdf.memLimit);
+                    new Notice(`${res.durationMs.toFixed(0)} ms`);
+                  }),
+                );
+              },
+            },
+          ],
+        },
+      ],
+    });
+
+    return items;
   }
 }

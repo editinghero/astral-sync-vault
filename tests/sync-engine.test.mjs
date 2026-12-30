@@ -90,6 +90,7 @@ function makeDevice(name, id, remote, secondary = null, opts = {}) {
     getBaseManifest: () => state.baseManifest,
     setBaseManifest: (m) => { state.baseManifest = m; },
     persistState: async () => undefined,
+    getConfigDir: () => ".obsidian",
     nowFn: opts.nowFn,
   });
   engine.setProviders(remote, secondary);

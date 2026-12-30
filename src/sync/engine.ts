@@ -89,7 +89,7 @@ const STATIC_IGNORED_PREFIXES = [".trash/", ".git/"];
 
 export function shouldIgnoreVaultPath(
   logicalPath: string,
-  configDir = ".obsidian",
+  configDir: string,
 ): boolean {
   const normConfig = configDir.replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
   if (normConfig && (logicalPath === normConfig || logicalPath.startsWith(`${normConfig}/`))) {
@@ -128,7 +128,7 @@ export class SyncEngine {
     persistState: () => Promise<void>;
     onStatusChange?: (status: SyncStatus, message?: string) => void;
     nowFn?: () => number;
-    getConfigDir?: () => string;
+    getConfigDir: () => string;
   }) {
     this.storage = opts.storage;
     this.lockManager = opts.lockManager;
@@ -139,7 +139,7 @@ export class SyncEngine {
     this.persistState = opts.persistState;
     this.onStatusChange = opts.onStatusChange;
     this.nowFn = opts.nowFn ?? (() => Date.now());
-    this.getConfigDir = opts.getConfigDir ?? (() => ".obsidian");
+    this.getConfigDir = opts.getConfigDir;
   }
 
   setProviders(primary: SyncProvider | null, secondary: SyncProvider | null): void {

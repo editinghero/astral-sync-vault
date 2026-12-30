@@ -260,7 +260,7 @@ export class AstralDashboardView extends ItemView {
       .addButton((b) =>
         b
           .setButtonText("Lock vault")
-          .setWarning()
+          .setDestructive()
           .setDisabled(isReadOnly)
           .onClick(() => {
             void this.plugin.lockTarget("vault", "").finally(() => void this.render());
@@ -302,7 +302,7 @@ export class AstralDashboardView extends ItemView {
           .addButton((b) =>
             b
               .setButtonText("Remove")
-              .setWarning()
+              .setDestructive()
               .setDisabled(isReadOnly)
               .onClick(() => {
                 void this.plugin.removeLockScopeWithBackup(scope.scopeId).finally(() => void this.render());

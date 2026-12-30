@@ -82,7 +82,6 @@ function createGuardedOpenFile(
       if (blockingScope) {
         if (!deps.isUnlockInFlight()) {
           deps.setUnlockInFlight(true);
-          const leafRef = this;
           void deps.unlockScopeAndRefresh(blockingScope).then((ok) => {
             deps.setUnlockInFlight(false);
             if (ok) {
@@ -92,7 +91,7 @@ function createGuardedOpenFile(
                   6000,
                 );
               }
-              void orig.call(leafRef, file, openState);
+              void orig.call(this, file, openState);
             }
           });
         }
