@@ -33,7 +33,7 @@ jobs:
         run: npm run build
 
       - name: Build test core bundle
-        run: node node_modules/esbuild/bin/esbuild tests/_core-entry.ts --bundle --platform=node --format=esm --outfile=.test-dist/core.mjs --external:libsodium-wrappers-sumo
+        run: npx esbuild tests/_core-entry.ts --bundle --platform=node --format=esm --outfile=.test-dist/core.mjs --external:libsodium-wrappers-sumo
 
       - name: Run tests
         run: npm test
