@@ -42,8 +42,8 @@ GitHub sync uses manual **Push** and **Pull** against a private repository. When
    - **Let AstralSync create the private repo for you**: select **All repositories**, set **Contents** to **Read and write**, and set **Administration** to **Read and write** (or **Repository creation: Write** if your GitHub page shows that permission). In AstralSync setup, enter a repo name and click **Create repo**.
    - **Create the empty private repo yourself (narrower access)**: no **Administration** or **Repository creation** permission is needed. Create an empty private repo on GitHub first, choose **Only select repositories**, select that repo, and set only **Contents** to **Read and write**.
 5. Generate and copy the token.
-6. Paste it into AstralSync (**Setup** or **Settings > GitHub > Token**) and tap **Load my repos** (or **Connect**). Your GitHub username is detected automatically.
-7. Pick the private repo from the list. Empty repos are initialized safely on setup or first **Push**.
+6. Paste it into AstralSync (**Setup** or **Settings > GitHub > Token**) and tap **Load my repos** (or **Connect**). Your GitHub username is detected automatically. GitHub tokens are stored encrypted via Obsidian's Keychain (`SecretStorage`), not plaintext in `data.json`.
+7. Pick the private repo from the list. Newly created repos and empty repos initialize automatically (if GitHub returns HTTP 404, double-check that your token has **Contents: Read and write** on that repo, or enable **Add a README file** when creating the repo).
 
 ### Option B: GitHub App Login (Device Flow)
 

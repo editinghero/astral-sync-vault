@@ -1,5 +1,6 @@
 import {
   Notice,
+  Platform,
   Plugin,
   TFile,
   TFolder,
@@ -66,7 +67,11 @@ function createGuardedOpenFile(
     findLockedBlockingScope: (path: string) => LockScopeRecord | null;
     isUnlockInFlight: () => boolean;
     setUnlockInFlight: (val: boolean) => void;
-    unlockScopeAndRefresh: (scope: LockScopeRecord) => Promise<boolean>;
+    unlockScopeAndRefresh: (
+      scope: LockScopeRecord,
+      targetFilePath?: string,
+      opts?: { manageInFlight?: boolean },
+    ) => Promise<boolean>;
   },
 ): (this: WorkspaceLeaf, file: TFile, openState?: OpenViewState) => Promise<void> {
   return function guardedOpenFile(
@@ -82,7 +87,7 @@ function createGuardedOpenFile(
       if (blockingScope) {
         if (!deps.isUnlockInFlight()) {
           deps.setUnlockInFlight(true);
-          void deps.unlockScopeAndRefresh(blockingScope).then((ok) => {
+          void deps.unlockScopeAndRefresh(blockingScope, file.path, { manageInFlight: false }).then((ok) => {
             deps.setUnlockInFlight(false);
             if (ok) {
               if (!isMarkdownPath(file.path)) {
@@ -120,7 +125,7 @@ function createDefaultState(deviceId: string): PersistedPluginState {
       bootFailedAttempts: 0,
       bootLockoutUntil: 0,
       promptStartupMode: true,
-      idleLockMinutes: 10,
+      idleLockMinutes: 2,
       primaryProvider: "github",
       secondaryProvider: "gdrive",
       github: {
@@ -215,8 +220,8 @@ export default class AstralSyncPlugin extends Plugin {
       getStatusClass: () => `astralsync-badge-${this.syncEngine.getStatus()}`,
       getActionLabel: () =>
         this.state.settings.primaryProvider === "github" ? "Push" : "Sync",
-      onClickLockedScope: (scope) => {
-        void this.unlockScopeAndRefresh(scope);
+      onClickLockedScope: (scope, clickedPath) => {
+        void this.unlockScopeAndRefresh(scope, clickedPath);
       },
       onOpenHome: () => {
         void this.openDashboard();
@@ -289,6 +294,7 @@ export default class AstralSyncPlugin extends Plugin {
     this.registerEvent(
       this.app.workspace.on("file-open", (file) => {
         if (!file || !(file instanceof TFile)) return;
+        if (this.bootGate?.isLocked()) return;
         this.lastActiveFilePath = file.path;
         void (async () => {
           try {
@@ -340,7 +346,19 @@ export default class AstralSyncPlugin extends Plugin {
       }),
     );
 
-    // Idle auto-lock check every 30s
+    // Keep unlocked scopes alive while the user is actively interacting with Obsidian.
+    const touchIfUnlocked = () => {
+      if (this.lockManager.hasUnlockedScopes()) {
+        this.lockManager.touchActivity();
+      }
+    };
+    this.registerDomEvent(document, "pointerdown", touchIfUnlocked, { passive: true });
+    this.registerDomEvent(document, "keydown", touchIfUnlocked);
+    this.registerEvent(
+      this.app.workspace.on("editor-change", touchIfUnlocked),
+    );
+
+    // Idle auto-lock check every 15s
     this.idleTimerId = window.setInterval(() => {
       void (async () => {
         const locked = this.lockManager.checkIdleLock(
@@ -353,7 +371,7 @@ export default class AstralSyncPlugin extends Plugin {
           new Notice("AstralSync auto-locked after idle timeout.");
         }
       })();
-    }, 30_000);
+    }, 15_000);
     this.registerInterval(this.idleTimerId);
 
     this.app.workspace.onLayoutReady(() => {
@@ -440,47 +458,115 @@ export default class AstralSyncPlugin extends Plugin {
     return "Local only";
   }
 
+  private static readonly SECRET_GITHUB_TOKEN = "astralsync-github-token";
+  private static readonly SECRET_GITHUB_REFRESH = "astralsync-github-refresh-token";
+
+  private readSecret(id: string): string {
+    try {
+      return this.app.secretStorage?.getSecret(id) ?? "";
+    } catch {
+      return "";
+    }
+  }
+
+  private writeSecret(id: string, value: string): void {
+    const secrets = this.app.secretStorage as
+      | (typeof this.app.secretStorage & { deleteSecret?: (key: string) => void })
+      | undefined;
+    if (!secrets) return;
+    try {
+      if (value) {
+        secrets.setSecret(id, value);
+      } else if (typeof secrets.deleteSecret === "function") {
+        secrets.deleteSecret(id);
+      } else {
+        secrets.setSecret(id, "");
+      }
+    } catch (err) {
+      if (value) {
+        new Notice(
+          `Could not store secret in Obsidian Keychain: ${err instanceof Error ? err.message : String(err)}`,
+          6000,
+        );
+      }
+    }
+  }
+
   async loadPluginState(): Promise<void> {
     const raw = (await this.loadData()) as Partial<PersistedPluginState> | null;
     const def = createDefaultState(await randomUuid());
     if (!raw) {
       this.state = def;
-      return;
+    } else {
+      this.state = {
+        ...def,
+        ...raw,
+        settings: {
+          ...def.settings,
+          ...(raw.settings ?? {}),
+          device: {
+            ...def.settings.device,
+            ...(raw.settings?.device ?? {}),
+          },
+          kdf: {
+            ...def.settings.kdf,
+            ...(raw.settings?.kdf ?? {}),
+          },
+          github: {
+            ...def.settings.github,
+            ...(raw.settings?.github ?? {}),
+          },
+          gdrive: {
+            ...def.settings.gdrive,
+            ...(raw.settings?.gdrive ?? {}),
+          },
+        },
+        pending: {
+          ...def.pending,
+          ...(raw.pending ?? {}),
+        },
+      };
     }
-    this.state = {
-      ...def,
-      ...raw,
-      settings: {
-        ...def.settings,
-        ...(raw.settings ?? {}),
-        device: {
-          ...def.settings.device,
-          ...(raw.settings?.device ?? {}),
-        },
-        kdf: {
-          ...def.settings.kdf,
-          ...(raw.settings?.kdf ?? {}),
-        },
-        github: {
-          ...def.settings.github,
-          ...(raw.settings?.github ?? {}),
-        },
-        gdrive: {
-          ...def.settings.gdrive,
-          ...(raw.settings?.gdrive ?? {}),
-        },
-      },
-      pending: {
-        ...def.pending,
-        ...(raw.pending ?? {}),
-      },
-    };
+
+    // Migrate any plaintext GitHub credentials out of data.json into Obsidian's encrypted SecretStorage.
+    let migrated = false;
+    const gh = this.state.settings.github;
+    if (gh.token) {
+      this.writeSecret(AstralSyncPlugin.SECRET_GITHUB_TOKEN, gh.token);
+      migrated = true;
+    } else {
+      gh.token = this.readSecret(AstralSyncPlugin.SECRET_GITHUB_TOKEN);
+    }
+    if (gh.refreshToken) {
+      this.writeSecret(AstralSyncPlugin.SECRET_GITHUB_REFRESH, gh.refreshToken);
+      migrated = true;
+    } else {
+      gh.refreshToken = this.readSecret(AstralSyncPlugin.SECRET_GITHUB_REFRESH);
+    }
+    if (migrated) {
+      await this.savePluginState();
+    }
   }
 
   async savePluginState(): Promise<void> {
     this.state.locks = this.lockManager.getScopes();
     this.state.deletedScopeIds = this.lockManager.getDeletedScopeIds();
-    await this.saveData(this.state);
+    const gh = this.state.settings.github;
+    this.writeSecret(AstralSyncPlugin.SECRET_GITHUB_TOKEN, gh.token);
+    this.writeSecret(AstralSyncPlugin.SECRET_GITHUB_REFRESH, gh.refreshToken);
+    // Never write plaintext GitHub tokens into data.json.
+    const sanitized: PersistedPluginState = {
+      ...this.state,
+      settings: {
+        ...this.state.settings,
+        github: {
+          ...gh,
+          token: "",
+          refreshToken: "",
+        },
+      },
+    };
+    await this.saveData(sanitized);
   }
 
   private async markSessionLockState(unlocked: boolean): Promise<void> {
@@ -816,7 +902,8 @@ export default class AstralSyncPlugin extends Plugin {
       setUnlockInFlight: (val) => {
         this.unlockPromptInFlight = val;
       },
-      unlockScopeAndRefresh: (scope) => this.unlockScopeAndRefresh(scope),
+      unlockScopeAndRefresh: (scope, targetFilePath, opts) =>
+        this.unlockScopeAndRefresh(scope, targetFilePath, opts),
     });
   }
 
@@ -849,22 +936,66 @@ export default class AstralSyncPlugin extends Plugin {
     });
   }
 
-  private async unlockScopeAndRefresh(scope: LockScopeRecord): Promise<boolean> {
-    const label =
-      scope.scopeType === "vault"
-        ? "vault"
-        : scope.scopeType === "folder"
-          ? "folder"
-          : "note";
-    const ok = await this.promptUnlockScope(scope.scopeId, label);
-    if (ok) {
-      this.explorerMask.update();
-      await this.reloadOpenViewsForPath(scope.scopeType === "vault" ? undefined : scope.targetPath);
+  private collapseMobileLeftSidebar(): void {
+    if (!Platform.isMobile) return;
+    const left = this.app.workspace.leftSplit as
+      | { collapse?: () => void; collapsed?: boolean }
+      | null;
+    if (left && !left.collapsed) {
+      try {
+        left.collapse?.();
+      } catch {
+        // ignore
+      }
     }
-    return ok;
+  }
+
+  private async unlockScopeAndRefresh(
+    scope: LockScopeRecord,
+    targetFilePath?: string,
+    opts?: { manageInFlight?: boolean },
+  ): Promise<boolean> {
+    const manageInFlight = opts?.manageInFlight !== false;
+    if (manageInFlight) {
+      if (this.unlockPromptInFlight) return false;
+      this.unlockPromptInFlight = true;
+    }
+    try {
+      const label =
+        scope.scopeType === "vault"
+          ? "vault"
+          : scope.scopeType === "folder"
+            ? "folder"
+            : "note";
+      this.collapseMobileLeftSidebar();
+      if (Platform.isMobile) {
+        await new Promise((r) => window.setTimeout(r, 40));
+      }
+      const ok = await this.promptUnlockScope(scope.scopeId, label);
+      if (ok) {
+        this.explorerMask.update();
+        if (targetFilePath) {
+          const af = this.app.vault.getAbstractFileByPath(targetFilePath);
+          if (af instanceof TFile) {
+            this.collapseMobileLeftSidebar();
+            await this.app.workspace.getLeaf(false).openFile(af);
+            return true;
+          }
+        }
+        await this.reloadOpenViewsForPath(
+          scope.scopeType === "vault" ? undefined : scope.targetPath,
+        );
+      }
+      return ok;
+    } finally {
+      if (manageInFlight) {
+        this.unlockPromptInFlight = false;
+      }
+    }
   }
 
   async promptUnlockScope(scopeId: string, label: string): Promise<boolean> {
+    this.collapseMobileLeftSidebar();
     const pw = await this.askPassword({
       title: `Unlock ${label}`,
       subtitle: "Decrypts temporarily in memory only. Closing Obsidian locks everything again.",
@@ -1310,6 +1441,7 @@ export default class AstralSyncPlugin extends Plugin {
   }
 
   async promptUnlockFile(logicalPath: string): Promise<boolean> {
+    this.collapseMobileLeftSidebar();
     const raw = await this.storage.readBytes(logicalPath);
     const det = detectLockStateFromBytes(logicalPath, raw);
     if (det.lockState !== "locked" || !det.scopeId) return true;

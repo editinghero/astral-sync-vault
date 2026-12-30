@@ -263,7 +263,7 @@ export class GitHubSyncProvider implements SyncProvider {
     const resp = await this.request(`${GITHUB_API}/user/repos`, "POST", {
       name: clean,
       private: true,
-      auto_init: false,
+      auto_init: true,
       description: "Encrypted AstralSync vault storage",
     });
     const created = this.parseJson<{
@@ -310,6 +310,7 @@ export class GitHubSyncProvider implements SyncProvider {
     repoFullName?: string;
     isPrivate?: boolean;
     canPush?: boolean;
+    defaultBranch?: string;
   }> {
     const userResp = await this.request(`${GITHUB_API}/user`, "GET");
     const user = this.parseJson<{ login: string }>(userResp, "getCurrentUser");
@@ -323,13 +324,19 @@ export class GitHubSyncProvider implements SyncProvider {
     const repo = this.parseJson<{
       full_name: string;
       private: boolean;
+      default_branch?: string;
       permissions?: { push?: boolean };
     }>(repoResp, "checkRepo");
+    if (repo.default_branch) {
+      s.branch = repo.default_branch;
+      if (this.saveSettings) await this.saveSettings();
+    }
     return {
       login: user.login,
       repoFullName: repo.full_name,
       isPrivate: repo.private,
       canPush: repo.permissions?.push,
+      defaultBranch: repo.default_branch || s.branch || "main",
     };
   }
 
@@ -510,13 +517,17 @@ export class GitHubSyncProvider implements SyncProvider {
   }
 
   /**
-   * Initializes an empty GitHub repository via the Contents API because
-   * GitHub returns HTTP 409 on POST /git/blobs for a repo with 0 commits.
+   * Initializes an empty GitHub repository because GitHub returns HTTP 409 on
+   * POST /git/blobs for a repo with 0 commits.
+   *
+   * 1) Try Contents API WITHOUT `branch` (passing a non-existent branch triggers HTTP 404).
+   * 2) If Contents API still returns 404/409, fall back to creating an initial commit on the
+   *    standard empty Git tree and pointing refs/heads/<branch> at it.
    */
   private async bootstrapEmptyRepo(
     branch: string,
     vaultHeader?: SyncVaultHeader,
-  ): Promise<string> {
+  ): Promise<{ commitSha: string; wroteVaultHeader: boolean }> {
     const initialPath = vaultHeader ? "astralsync.vault.json" : ".astralsync-init";
     const initialBytes = vaultHeader
       ? utf8Encode(JSON.stringify(vaultHeader, null, 2))
@@ -527,14 +538,54 @@ export class GitHubSyncProvider implements SyncProvider {
       {
         message: "astralsync init",
         content: toBase64(initialBytes),
-        branch,
       },
     );
-    const putData = this.parseJson<{ commit: { sha: string } }>(
-      putResp,
-      "bootstrapEmptyRepo",
+    if (putResp.status >= 200 && putResp.status < 300) {
+      const putData = JSON.parse(putResp.text) as { commit: { sha: string } };
+      return {
+        commitSha: putData.commit.sha,
+        wroteVaultHeader: Boolean(vaultHeader),
+      };
+    }
+
+    if (putResp.status === 404 || putResp.status === 409) {
+      const EMPTY_TREE_SHA = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+      const emptyCommitResp = await this.request(
+        `${this.repoBase}/git/commits`,
+        "POST",
+        {
+          message: "astralsync init",
+          tree: EMPTY_TREE_SHA,
+          parents: [],
+        },
+      );
+      if (emptyCommitResp.status >= 200 && emptyCommitResp.status < 300) {
+        const emptyCommit = JSON.parse(emptyCommitResp.text) as { sha: string };
+        const refResp = await this.request(
+          `${this.repoBase}/git/refs`,
+          "POST",
+          {
+            ref: `refs/heads/${branch}`,
+            sha: emptyCommit.sha,
+          },
+        );
+        if (refResp.status >= 200 && refResp.status < 300) {
+          return {
+            commitSha: emptyCommit.sha,
+            wroteVaultHeader: false,
+          };
+        }
+      }
+      throw new NetworkError(
+        `GitHub could not initialize this repository (HTTP ${putResp.status}). Verify your token has "Contents: Read and write" access to this repository (fine-grained tokens must select the repo under "Only select repositories"), or initialize it on GitHub by enabling "Add a README file" and try again.`,
+        putResp.status,
+      );
+    }
+
+    throw new NetworkError(
+      `GitHub bootstrapEmptyRepo failed (HTTP ${putResp.status}): ${putResp.text.slice(0, 200)}`,
+      putResp.status,
     );
-    return putData.commit.sha;
   }
 
   private async createBlob(bytes: Uint8Array): Promise<string> {
@@ -560,10 +611,11 @@ export class GitHubSyncProvider implements SyncProvider {
     let parentCommitSha = currentHead.headRefSha;
     let bootstrappedVaultHeader = false;
 
-    // Empty GitHub repositories reject POST /git/blobs with HTTP 409; initialize first via /contents.
+    // Empty GitHub repositories reject POST /git/blobs with HTTP 409; initialize first.
     if (!currentHead.exists) {
-      parentCommitSha = await this.bootstrapEmptyRepo(branch, payload.vaultHeader);
-      bootstrappedVaultHeader = Boolean(payload.vaultHeader);
+      const boot = await this.bootstrapEmptyRepo(branch, payload.vaultHeader);
+      parentCommitSha = boot.commitSha;
+      bootstrappedVaultHeader = boot.wroteVaultHeader;
     }
 
     const treeEntries: Array<{

@@ -497,10 +497,11 @@ test("overlapping 3-way merge keeps both copies, destructive remote actions requ
         return { status: 200, headers: {}, text: JSON.stringify({ object: { sha: headSha } }), arrayBuffer: new ArrayBuffer(0) };
       }
       if (req.url.includes("/contents/") && req.method === "PUT") {
-        // Bootstrap empty repo via Contents API (avoids 409 on /git/blobs!)
+        // Bootstrap empty repo via Contents API without `branch` (avoids 404/409 on empty repos!)
         const m = req.url.match(/\/contents\/([^?]+)/);
         const p = decodeURIComponent(m[1]);
         const body = JSON.parse(req.body);
+        assert.equal(body.branch, undefined);
         const bsha = `b${++cseq}`;
         blobs.set(bsha, body.content);
         headTree[p] = bsha;
@@ -720,6 +721,7 @@ test("custom commit recovery (checkRemoteAtRef) and GitHub repo auto-detection/c
       if (req.url === "https://api.github.com/user/repos" && req.method === "POST") {
         const b = JSON.parse(req.body);
         assert.equal(b.private, true);
+        assert.equal(b.auto_init, true);
         return { status: 201, headers: {}, text: JSON.stringify({ name: b.name, default_branch: "main", owner: { login: "alice" } }), arrayBuffer: new ArrayBuffer(0) };
       }
       return { status: 404, headers: {}, text: "{}", arrayBuffer: new ArrayBuffer(0) };
@@ -732,6 +734,77 @@ test("custom commit recovery (checkRemoteAtRef) and GitHub repo auto-detection/c
   const created = await gh.createPrivateRepo("new-secret");
   assert.equal(created.owner, "alice");
   assert.equal(created.repo, "new-secret");
+
+  // Empty repo fallback when PUT /contents returns 404 -> empty tree commit + POST /git/refs,
+  // and still writes astralsync.vault.json in the subsequent tree!
+  let fbHead = null;
+  let wroteHeaderInTree = false;
+  let createdEmptyTree = false;
+  const ghFallback = new GitHubSyncProvider(
+    () => ({ ...ghSettings, owner: "alice", repo: "empty-one", branch: "main" }),
+    async (req) => {
+      if (req.url.endsWith("/git/ref/heads/main") && req.method === "GET") {
+        if (!fbHead) return { status: 404, headers: {}, text: "{}", arrayBuffer: new ArrayBuffer(0) };
+        return { status: 200, headers: {}, text: JSON.stringify({ object: { sha: fbHead } }), arrayBuffer: new ArrayBuffer(0) };
+      }
+      if (req.url.includes("/contents/") && req.method === "PUT") {
+        return { status: 404, headers: {}, text: '{"message":"Not Found"}', arrayBuffer: new ArrayBuffer(0) };
+      }
+      if (req.url.endsWith("/git/commits") && req.method === "POST") {
+        const b = JSON.parse(req.body);
+        if (b.tree === "4b825dc642cb6eb9a060e54bf8d69288fbee4904") createdEmptyTree = true;
+        fbHead = createdEmptyTree && !b.parents.length ? "c-empty" : "c-next";
+        return { status: 201, headers: {}, text: JSON.stringify({ sha: fbHead }), arrayBuffer: new ArrayBuffer(0) };
+      }
+      if (req.url.endsWith("/git/refs") && req.method === "POST") {
+        const b = JSON.parse(req.body);
+        assert.equal(b.ref, "refs/heads/main");
+        return { status: 201, headers: {}, text: JSON.stringify({ object: { sha: b.sha } }), arrayBuffer: new ArrayBuffer(0) };
+      }
+      if (req.url.endsWith("/git/blobs") && req.method === "POST") {
+        return { status: 201, headers: {}, text: JSON.stringify({ sha: "blob-1" }), arrayBuffer: new ArrayBuffer(0) };
+      }
+      if (req.url.includes("/git/commits/") && req.method === "GET") {
+        return { status: 200, headers: {}, text: JSON.stringify({ tree: { sha: "t-empty" } }), arrayBuffer: new ArrayBuffer(0) };
+      }
+      if (req.url.endsWith("/git/trees") && req.method === "POST") {
+        const b = JSON.parse(req.body);
+        if (b.tree.some((e) => e.path === "astralsync.vault.json")) wroteHeaderInTree = true;
+        return { status: 201, headers: {}, text: JSON.stringify({ sha: "t-next" }), arrayBuffer: new ArrayBuffer(0) };
+      }
+      if (req.url.includes("/git/refs/heads/main") && req.method === "PATCH") {
+        return { status: 200, headers: {}, text: JSON.stringify({ object: { sha: "c-next" } }), arrayBuffer: new ArrayBuffer(0) };
+      }
+      return { status: 404, headers: {}, text: "{}", arrayBuffer: new ArrayBuffer(0) };
+    },
+  );
+  await ghFallback.commitRevision({
+    expectedHeadRefSha: null,
+    revisionId: "r-empty-fb",
+    vaultHeader: { v: 1, purpose: "sync-vault", scopeId: "s", kdf: { alg: "argon2id", opsLimit: 3, memLimit: 67108864 }, keySlots: [] },
+    manifestBytes: new Uint8Array([1, 2, 3]),
+    newBlobs: {},
+    retainedObjectIds: new Set(),
+  });
+  assert.equal(createdEmptyTree, true);
+  assert.equal(wroteHeaderInTree, true);
+
+  // If both Contents API and empty-tree commit fail with 404, throw actionable guidance
+  const ghDenied = new GitHubSyncProvider(
+    () => ({ ...ghSettings, owner: "alice", repo: "denied-one", branch: "main" }),
+    async () => ({ status: 404, headers: {}, text: '{"message":"Not Found"}', arrayBuffer: new ArrayBuffer(0) }),
+  );
+  await assert.rejects(
+    () =>
+      ghDenied.commitRevision({
+        expectedHeadRefSha: null,
+        revisionId: "r-denied",
+        manifestBytes: new Uint8Array([1]),
+        newBlobs: {},
+        retainedObjectIds: new Set(),
+      }),
+    /Contents: Read and write.*Add a README file/,
+  );
 });
 
 test("removed lock scope is not resurrected on Pull, and unencrypted sync keeps LOCKED notes encrypted", async () => {

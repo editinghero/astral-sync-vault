@@ -213,11 +213,11 @@ export class AstralSyncSettingTab extends PluginSettingTab {
         },
         {
           name: "Auto-lock when idle (minutes)",
-          desc: "Set 0 to disable. Closing Obsidian locks everything.",
+          desc: "Re-locks unlocked notes/folders in memory after inactivity. Set 0 to disable. Closing Obsidian always locks everything.",
           control: {
             type: "number",
             key: "idleLockMinutes",
-            defaultValue: 10,
+            defaultValue: 2,
             min: 0,
             step: 1,
           },
@@ -291,7 +291,7 @@ export class AstralSyncSettingTab extends PluginSettingTab {
       if (s.github.authMethod === "pat") {
         ghItems.push({
           name: "Token",
-          desc: "Paste your GitHub token. Username and repos are detected automatically.",
+          desc: "Paste your GitHub token (stored encrypted in Obsidian Keychain, not data.json). Username and repos are detected automatically.",
           render: (setting) => {
             setting
               .addText((t) => {

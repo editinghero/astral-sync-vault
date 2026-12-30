@@ -24,7 +24,7 @@ export class ExplorerMaskManager {
   private readonly getStatusText: () => string;
   private readonly getStatusClass: () => string;
   private readonly getActionLabel: () => string;
-  private readonly onClickLockedScope: (scope: LockScopeRecord) => void;
+  private readonly onClickLockedScope: (scope: LockScopeRecord, clickedPath: string) => void;
   private readonly onOpenHome: () => void;
   private readonly onPrimaryAction: () => void;
 
@@ -38,7 +38,7 @@ export class ExplorerMaskManager {
     getStatusText: () => string;
     getStatusClass: () => string;
     getActionLabel: () => string;
-    onClickLockedScope: (scope: LockScopeRecord) => void;
+    onClickLockedScope: (scope: LockScopeRecord, clickedPath: string) => void;
     onOpenHome: () => void;
     onPrimaryAction: () => void;
   }) {
@@ -55,10 +55,9 @@ export class ExplorerMaskManager {
   attach(): void {
     if (this.eventHandlers.length === 0) {
       const handler = (ev: Event) => this.handleInteractCapture(ev);
-      for (const type of ["pointerdown", "touchstart", "click"]) {
-        document.addEventListener(type, handler, true);
-        this.eventHandlers.push({ type, fn: handler });
-      }
+      // Only intercept click in capture phase so Android swipe-scrolling and synthetic clicks are not cancelled.
+      document.addEventListener("click", handler, true);
+      this.eventHandlers.push({ type: "click", fn: handler });
     }
     if (!this.observer) {
       this.observer = new MutationObserver(() => {
@@ -224,7 +223,7 @@ export class ExplorerMaskManager {
     ev.stopImmediatePropagation();
 
     if (ev.type === "click") {
-      this.onClickLockedScope(hit);
+      this.onClickLockedScope(hit, normPath(rawPath));
     }
   }
 }

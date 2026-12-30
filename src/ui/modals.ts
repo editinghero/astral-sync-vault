@@ -1034,10 +1034,35 @@ export class SetupWizardModal extends Modal {
                 keepLastNCommits: this.keepLastNCommits,
                 cooldownSeconds: 30,
               }), this.deps.http);
-              this.remoteExists = Boolean(await tempGh.readVaultHeader());
-            } catch {
-              // Empty or brand new repo is valid!
-              this.remoteExists = false;
+              try {
+                const check = await tempGh.testConnection();
+                if (check.canPush === false) {
+                  new Notice(
+                    "Your GitHub token does not have write access to this repo. Grant 'Contents: Read and write'.",
+                    7000,
+                  );
+                  return;
+                }
+                if (check.defaultBranch) this.gh.branch = check.defaultBranch;
+              } catch (err) {
+                new Notice(
+                  `Could not access repo ${this.gh.owner}/${this.gh.repo}: ${err instanceof Error ? err.message : String(err)}`,
+                  7000,
+                );
+                return;
+              }
+              try {
+                this.remoteExists = Boolean(await tempGh.readVaultHeader());
+              } catch {
+                // Empty or brand new repo is valid!
+                this.remoteExists = false;
+              }
+            } catch (err) {
+              new Notice(
+                `GitHub check failed: ${err instanceof Error ? err.message : String(err)}`,
+                7000,
+              );
+              return;
             } finally {
               nextBtn.disabled = false;
             }
@@ -1289,8 +1314,8 @@ export class GuideModal extends Modal {
       "Tap Generate new token, name it AstralSync, and set an expiration.",
       "If you want AstralSync to create the private repo for you: pick All repositories, then set Contents: Read and write AND Administration: Read and write (or Repository creation: Write if shown). In Setup, type a name and tap Create repo.",
       "If you already created an empty private repo yourself (narrower access): no repo-creation or Administration permission is needed. Pick Only select repositories, choose your repo, and set only Contents: Read and write.",
-      "Generate and copy the token, paste it into AstralSync, and tap Load my repos. Your username is detected automatically.",
-      "Select your private repo from the list. Empty repos initialize automatically.",
+      "Generate and copy the token, paste it into AstralSync, and tap Load my repos. Your username is detected automatically. Tokens are stored encrypted in Obsidian Keychain (not data.json).",
+      "Select your private repo from the list. Empty repos initialize automatically (if GitHub returns 404, verify 'Contents: Read and write' access or enable 'Add a README file' when creating the repo).",
     ]) {
       patSteps.createEl("li", { text: s });
     }
