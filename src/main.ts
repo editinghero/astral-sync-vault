@@ -9,6 +9,7 @@ import {
   type OpenViewState,
 } from "obsidian";
 import {
+  DEFAULT_BACKGROUND_AUTO_LOCK_MINUTES,
   DEFAULT_GDRIVE_POLL_SECONDS,
   DEFAULT_GITHUB_COOLDOWN_SECONDS,
   DEFAULT_KDF_MEM_LIMIT,
@@ -25,8 +26,17 @@ import {
   type SyncStatus,
 } from "./types";
 import { bytesEqual, isMarkdownPath, normalizeVaultPath, utf8Decode } from "./crypto/encoding";
-import { createBootGateHeader, randomUuid, zeroBytes } from "./crypto/envelope";
+import {
+  createBootGateHeader,
+  randomUuid,
+  verifyBootGatePassword,
+  zeroBytes,
+} from "./crypto/envelope";
 import { createEncryptedExportArchive } from "./crypto/export-archive";
+import {
+  isBackgroundLockDue,
+  normalizeBackgroundAutoLockMinutes,
+} from "./lock/background-lock";
 import {
   detectLockStateFromBytes,
   isPathWithinScope,
@@ -38,7 +48,7 @@ import { shouldIgnoreVaultPath, SyncEngine } from "./sync/engine";
 import { GitHubSyncProvider } from "./sync/providers/github";
 import { GoogleDriveSyncProvider } from "./sync/providers/gdrive";
 import type { SyncProvider } from "./sync/providers/types";
-import { BootGateOverlay } from "./ui/boot-gate";
+import { BootGateOverlay, type BootGateUnlockResult } from "./ui/boot-gate";
 import { ObsidianEditorBridge } from "./ui/editor-bridge";
 import { ExplorerMaskManager } from "./ui/explorer-mask";
 import {
@@ -51,6 +61,7 @@ import {
   NotePickerModal,
   PasswordPromptModal,
   PendingListModal,
+  ProgressModal,
   SetupWizardModal,
   WarningsModal,
 } from "./ui/modals";
@@ -126,6 +137,9 @@ function createDefaultState(deviceId: string): PersistedPluginState {
       bootLockoutUntil: 0,
       promptStartupMode: true,
       idleLockMinutes: 2,
+      backgroundAutoLockMinutes: DEFAULT_BACKGROUND_AUTO_LOCK_MINUTES,
+      lastBackgroundAt: 0,
+      vaultLocked: false,
       primaryProvider: "github",
       secondaryProvider: "gdrive",
       github: {
@@ -187,6 +201,8 @@ export default class AstralSyncPlugin extends Plugin {
   private statusBarEl!: HTMLElement;
   private driveTimerId: number | null = null;
   private idleTimerId: number | null = null;
+  private backgroundLockTimerId: number | null = null;
+  private vaultLockInProgress = false;
   private lastActiveFilePath = "";
   private sessionMainPassword = ""; // memory-only, cleared on lockAll/unload/idle
   private syncProgress: { active: boolean; percent: number; step: string } = {
@@ -220,7 +236,12 @@ export default class AstralSyncPlugin extends Plugin {
       getStatusClass: () => `astralsync-badge-${this.syncEngine.getStatus()}`,
       getActionLabel: () =>
         this.state.settings.primaryProvider === "github" ? "Push" : "Sync",
+      getIsVaultLocked: () => this.isVaultLocked(),
       onClickLockedScope: (scope, clickedPath) => {
+        if (scope.scopeType === "vault") {
+          this.openMasterPasswordPage({ showModeStep: false });
+          return;
+        }
         void this.unlockScopeAndRefresh(scope, clickedPath);
       },
       onOpenHome: () => {
@@ -228,6 +249,9 @@ export default class AstralSyncPlugin extends Plugin {
       },
       onPrimaryAction: () => {
         void this.syncNowManual();
+      },
+      onUnlockVault: () => {
+        this.openMasterPasswordPage({ showModeStep: false });
       },
     });
 
@@ -279,7 +303,15 @@ export default class AstralSyncPlugin extends Plugin {
     this.registerFileMenu();
     this.addSettingTab(new AstralSyncSettingTab(this.app, this));
 
+    const recordBackgroundTimestamp = () => {
+      if (!this.isVaultLocked()) {
+        this.state.settings.lastBackgroundAt = Date.now();
+        void this.savePluginState();
+      }
+    };
     const clearOnExit = () => {
+      recordBackgroundTimestamp();
+      this.clearBackgroundAutoLockTimer();
       this.sessionMainPassword = "";
       this.lockManager.lockAll();
       this.syncEngine.clearSyncKey();
@@ -288,7 +320,21 @@ export default class AstralSyncPlugin extends Plugin {
       void this.savePluginState();
     };
     this.registerDomEvent(window, "beforeunload", clearOnExit);
-    this.registerDomEvent(window, "pagehide", clearOnExit);
+    this.registerDomEvent(window, "pagehide", recordBackgroundTimestamp);
+    this.registerDomEvent(document, "visibilitychange", () => {
+      if (document.visibilityState === "hidden") {
+        recordBackgroundTimestamp();
+        this.rescheduleBackgroundAutoLock();
+      } else {
+        this.clearBackgroundAutoLockTimer();
+        void this.checkBackgroundAutoLockOnResume();
+      }
+    });
+    this.registerDomEvent(window, "focus", () => {
+      if (document.visibilityState === "visible") {
+        void this.checkBackgroundAutoLockOnResume();
+      }
+    });
 
     // Enforce Read-only preview mode AND prompt unlock when opening locked notes!
     this.registerEvent(
@@ -358,17 +404,20 @@ export default class AstralSyncPlugin extends Plugin {
       this.app.workspace.on("editor-change", touchIfUnlocked),
     );
 
-    // Idle auto-lock check every 15s
+    // Idle auto-lock check every 15s (keeps sessionMainPassword only while background
+    // auto-lock is enabled so the 10-minute background timer can still encrypt files).
     this.idleTimerId = window.setInterval(() => {
       void (async () => {
         const locked = this.lockManager.checkIdleLock(
           this.state.settings.idleLockMinutes,
         );
         if (locked) {
-          this.sessionMainPassword = "";
+          if (normalizeBackgroundAutoLockMinutes(this.state.settings.backgroundAutoLockMinutes) === 0) {
+            this.sessionMainPassword = "";
+          }
           await this.markSessionLockState(false);
           this.refreshLockedViews();
-          new Notice("AstralSync auto-locked after idle timeout.");
+          new Notice("AstralSync auto-locked open note/folder scopes after idle timeout.");
         }
       })();
     }, 15_000);
@@ -379,20 +428,84 @@ export default class AstralSyncPlugin extends Plugin {
       if (!this.state.settings.setupCompleted) {
         this.openSetupWizard();
       } else {
+        const s = this.state.settings;
+        const mins = normalizeBackgroundAutoLockMinutes(s.backgroundAutoLockMinutes);
+        if (!s.vaultLocked && isBackgroundLockDue(s.lastBackgroundAt, Date.now(), mins)) {
+          s.vaultLocked = true;
+          s.lastBackgroundAt = 0;
+          void this.savePluginState();
+          new Notice(
+            `More than ${mins} minute(s) passed while closed. Enter your master password to continue (click Lock before closing to encrypt files on disk).`,
+            8000,
+          );
+        }
         this.launchStartupOverlay();
       }
     });
   }
 
-  private launchStartupOverlay(): void {
-    const requirePassword =
-      this.state.settings.encryptedBackup !== false &&
-      Boolean(this.state.settings.bootGateHeader);
-    const showModeStep = this.state.settings.promptStartupMode;
-    if (!requirePassword && !showModeStep) {
-      this.applyStartupMode("edit");
+  isVaultLocked(): boolean {
+    if (this.state.settings.vaultLocked) return true;
+    return Object.values(this.lockManager.getScopes()).some(
+      (s) => s.scopeType === "vault" && !this.lockManager.isScopeUnlocked(s.scopeId),
+    );
+  }
+
+  private clearBackgroundAutoLockTimer(): void {
+    if (this.backgroundLockTimerId !== null) {
+      window.clearTimeout(this.backgroundLockTimerId);
+      this.backgroundLockTimerId = null;
+    }
+  }
+
+  rescheduleBackgroundAutoLock(): void {
+    this.clearBackgroundAutoLockTimer();
+    const mins = normalizeBackgroundAutoLockMinutes(
+      this.state.settings.backgroundAutoLockMinutes,
+    );
+    if (mins <= 0 || this.isVaultLocked()) return;
+    if (document.visibilityState !== "hidden") return;
+    if (!this.sessionMainPassword) return;
+    this.backgroundLockTimerId = window.setTimeout(() => {
+      this.backgroundLockTimerId = null;
+      void this.checkBackgroundAutoLockOnResume();
+    }, mins * 60_000);
+  }
+
+  private async checkBackgroundAutoLockOnResume(): Promise<void> {
+    const s = this.state.settings;
+    const mins = normalizeBackgroundAutoLockMinutes(s.backgroundAutoLockMinutes);
+    if (mins <= 0 || this.isVaultLocked() || this.vaultLockInProgress) return;
+    if (!isBackgroundLockDue(s.lastBackgroundAt, Date.now(), mins)) {
+      if (document.visibilityState === "visible" && s.lastBackgroundAt) {
+        s.lastBackgroundAt = 0;
+        await this.savePluginState();
+      }
       return;
     }
+    if (this.sessionMainPassword) {
+      await this.lockVaultNow(this.sessionMainPassword, {
+        showProgressModal: false,
+        openMasterPageAfter: true,
+      });
+      new Notice(`Vault auto-locked and encrypted after ${mins} minute(s) in the background.`);
+      return;
+    }
+    s.vaultLocked = true;
+    s.lastBackgroundAt = 0;
+    await this.savePluginState();
+    this.refreshLockedViews();
+    this.updateStatusBar(this.syncEngine.getStatus());
+    this.openMasterPasswordPage({ showModeStep: false });
+  }
+
+  openMasterPasswordPage(opts?: { showModeStep?: boolean; requirePassword?: boolean }): void {
+    const hasVerifier =
+      Boolean(this.state.settings.bootGateHeader) ||
+      Object.values(this.lockManager.getScopes()).some((s) => s.scopeType === "vault");
+    const requirePassword = opts?.requirePassword ?? (hasVerifier || this.isVaultLocked());
+    const showModeStep = opts?.showModeStep ?? false;
+
     this.bootGate?.destroy();
     this.bootGate = new BootGateOverlay({
       getHeader: () => this.state.settings.bootGateHeader,
@@ -405,21 +518,42 @@ export default class AstralSyncPlugin extends Plugin {
         this.state.settings.bootLockoutUntil = next.lockoutUntil;
         await this.savePluginState();
       },
+      onVerifyAndUnlock: (pw, onProgress) => this.unlockVaultWithPassword(pw, onProgress),
       onComplete: ({ password, mode }) => {
         this.bootGate = null;
         if (password) {
           this.sessionMainPassword = password;
-          if (this.state.settings.encryptedBackup !== false) {
-            void this.syncEngine.initializeOrUnlockSyncKey(password).catch(() => undefined);
-          }
         }
         this.applyStartupMode(mode);
+      },
+      onClose: () => {
+        this.bootGate = null;
+        this.refreshDashboards();
+        this.explorerMask?.update();
+        if (this.isVaultLocked()) {
+          new Notice("Vault is still locked. Tap Unlock on Home to open the master password page.");
+        }
       },
     });
     this.bootGate.show({ requirePassword, showModeStep });
   }
 
+  private launchStartupOverlay(): void {
+    const vaultLocked = this.isVaultLocked();
+    const requirePassword =
+      vaultLocked ||
+      (this.state.settings.encryptedBackup !== false &&
+        Boolean(this.state.settings.bootGateHeader));
+    const showModeStep = this.state.settings.promptStartupMode;
+    if (!requirePassword && !showModeStep) {
+      this.applyStartupMode("edit");
+      return;
+    }
+    this.openMasterPasswordPage({ requirePassword, showModeStep });
+  }
+
   override onunload(): void {
+    this.clearBackgroundAutoLockTimer();
     this.bootGate?.destroy();
     this.bootGate = null;
     this.stopAutoDriveTimer();
@@ -622,11 +756,13 @@ export default class AstralSyncPlugin extends Plugin {
       gdrive: {
         clientId: this.state.settings.gdrive.clientId,
       },
-      onFinish: async (res) => {
+      onFinish: async (res, onProgress) => {
         const s = this.state.settings;
         s.device.deviceName = res.deviceName;
         s.primaryProvider = res.provider;
         s.useSamePasswordForLocks = res.useSamePasswordForLocks;
+        s.vaultLocked = false;
+        s.lastBackgroundAt = 0;
         s.github = {
           ...s.github,
           authMethod: res.github.authMethod,
@@ -647,30 +783,47 @@ export default class AstralSyncPlugin extends Plugin {
         this.rebuildProviders();
         this.sessionMainPassword = res.encryptedBackup ? res.mainPassword : "";
         if (res.encryptedBackup && res.mainPassword) {
+          onProgress(15, "Deriving master key (Argon2id)...");
           this.state.settings.bootGateHeader = await createBootGateHeader(
             res.mainPassword,
             s.kdf.opsLimit,
             s.kdf.memLimit,
           );
           if (res.provider === "github") {
+            onProgress(30, "Initializing sync encryption key...");
             await this.syncEngine.initializeOrUnlockSyncKey(res.mainPassword);
             if (!res.remoteExists) {
               try {
-                await this.syncEngine.pushLocal({ manual: true, ignoreCooldown: true });
+                await this.syncEngine.pushLocal({
+                  manual: true,
+                  ignoreCooldown: true,
+                  onProgress: (pct, step) =>
+                    onProgress(35 + Math.round(pct * 0.6), step),
+                });
               } catch (err) {
                 new Notice(
                   `Repo connected. Tap Push when ready (${err instanceof Error ? err.message : String(err)}).`,
                   6000,
                 );
               }
+            } else {
+              onProgress(90, "Sync key unlocked.");
             }
+          } else {
+            onProgress(85, "Encryption configured.");
           }
         } else {
           this.state.settings.bootGateHeader = null;
           this.syncEngine.clearSyncKey();
           if (res.provider === "github" && !res.remoteExists) {
+            onProgress(30, "Initializing repository...");
             try {
-              await this.syncEngine.pushLocal({ manual: true, ignoreCooldown: true });
+              await this.syncEngine.pushLocal({
+                manual: true,
+                ignoreCooldown: true,
+                onProgress: (pct, step) =>
+                  onProgress(30 + Math.round(pct * 0.65), step),
+              });
             } catch (err) {
               new Notice(
                 `Repo connected. Tap Push when ready (${err instanceof Error ? err.message : String(err)}).`,
@@ -682,6 +835,7 @@ export default class AstralSyncPlugin extends Plugin {
 
         s.setupCompleted = true;
         await this.savePluginState();
+        onProgress(100, "Setup complete.");
         this.explorerMask.update();
         await this.openDashboard();
         new Notice(
@@ -1108,7 +1262,12 @@ export default class AstralSyncPlugin extends Plugin {
     this.addCommand({
       id: "lock-vault",
       name: "Lock vault",
-      callback: () => void this.lockTarget("vault", ""),
+      callback: () => void this.lockVaultFromHome(),
+    });
+    this.addCommand({
+      id: "unlock-vault",
+      name: "Open master password / Unlock vault",
+      callback: () => this.openMasterPasswordPage({ showModeStep: false }),
     });
     this.addCommand({
       id: "lock-all",
@@ -1322,17 +1481,299 @@ export default class AstralSyncPlugin extends Plugin {
     }
   }
 
+  async lockVaultFromHome(): Promise<void> {
+    if (this.syncEngine.getStartupMode() === "read-only") {
+      new Notice("Read-only mode disables locking changes.");
+      return;
+    }
+    if (this.vaultLockInProgress) return;
+
+    let pw = this.sessionMainPassword;
+    if (!pw) {
+      if (this.state.settings.bootGateHeader) {
+        const entered = await this.askPassword({
+          title: "Lock vault",
+          subtitle: "Enter your master password to encrypt all files and lock the vault.",
+          confirmMode: false,
+        });
+        if (!entered) return;
+        const ok = await verifyBootGatePassword(this.state.settings.bootGateHeader, entered);
+        if (!ok) {
+          new Notice("Wrong master password.");
+          return;
+        }
+        pw = entered;
+      } else {
+        const created = await this.askPassword({
+          title: "Lock vault",
+          subtitle: "Set a master password to encrypt all files and lock the vault.",
+          confirmMode: true,
+        });
+        if (!created) return;
+        pw = created;
+      }
+    }
+
+    await this.lockVaultNow(pw, { showProgressModal: true, openMasterPageAfter: true });
+  }
+
+  async lockVaultNow(
+    password: string,
+    opts?: { showProgressModal?: boolean; openMasterPageAfter?: boolean },
+  ): Promise<void> {
+    if (this.vaultLockInProgress) return;
+    this.vaultLockInProgress = true;
+    this.clearBackgroundAutoLockTimer();
+
+    const modal = opts?.showProgressModal ? new ProgressModal(this.app, "Locking vault") : null;
+    modal?.open();
+    const report = (pct: number, step: string) => {
+      modal?.update(pct, step);
+      this.setProgress(true, pct, step);
+    };
+
+    try {
+      report(5, "Preparing vault lock...");
+      if (!this.state.settings.bootGateHeader) {
+        report(10, "Deriving master key (Argon2id)...");
+        this.state.settings.bootGateHeader = await createBootGateHeader(
+          password,
+          this.state.settings.kdf.opsLimit,
+          this.state.settings.kdf.memLimit,
+        );
+      }
+
+      let vaultScope = Object.values(this.lockManager.getScopes()).find(
+        (s) => s.scopeType === "vault",
+      );
+      if (vaultScope) {
+        if (!this.lockManager.isScopeUnlocked(vaultScope.scopeId)) {
+          report(14, "Unlocking vault scope key...");
+          try {
+            await this.lockManager.unlockScope(vaultScope.scopeId, password);
+          } catch {
+            vaultScope = undefined;
+          }
+        }
+      }
+      if (!vaultScope) {
+        report(14, "Creating vault key (Argon2id)...");
+        vaultScope = await this.lockManager.createLockScope({
+          scopeType: "vault",
+          targetPath: "",
+          password,
+          opsLimit: this.state.settings.kdf.opsLimit,
+          memLimit: this.state.settings.kdf.memLimit,
+        });
+      }
+
+      this.state.sessionDirtyWriteInProgress = true;
+      await this.savePluginState();
+
+      const cfg = this.getConfigDir();
+      const targetFiles = (await this.storage.listVaultFiles()).filter(
+        (f) => !shouldIgnoreVaultPath(f, cfg),
+      );
+      const total = Math.max(1, targetFiles.length);
+      let encryptedCount = 0;
+      const skippedLarge: string[] = [];
+      const failedFiles: string[] = [];
+
+      for (let i = 0; i < targetFiles.length; i++) {
+        const filePath = targetFiles[i];
+        const pct = 18 + Math.round(((i + 1) / total) * 74);
+        report(pct, `Encrypting ${i + 1}/${targetFiles.length}...`);
+
+        const abstract = this.app.vault.getAbstractFileByPath(filePath);
+        if (abstract instanceof TFile && abstract.stat.size > MAX_SAFE_ENCRYPT_BYTES) {
+          skippedLarge.push(filePath);
+          continue;
+        }
+        const raw = await this.storage.readBytes(filePath);
+        if (raw.byteLength > MAX_SAFE_ENCRYPT_BYTES) {
+          skippedLarge.push(filePath);
+          continue;
+        }
+        const det = detectLockStateFromBytes(filePath, raw);
+        if (det.lockState === "locked") {
+          continue; // Already encrypted (either vault scope or custom note/folder lock)
+        }
+        try {
+          const encrypted = await this.lockManager.encryptFileBytesForScope(
+            filePath,
+            raw,
+            vaultScope.scopeId,
+          );
+          // Safety self-check: verify ciphertext decrypts identically in memory before replacing disk!
+          const check = await this.lockManager.decryptFileBytesInMemory(filePath, encrypted);
+          try {
+            if (!bytesEqual(check.plaintext, raw)) {
+              throw new Error(`Encryption self-check failed for "${filePath}".`);
+            }
+          } finally {
+            zeroBytes(check.plaintext);
+          }
+          await this.storage.writeBytes(filePath, encrypted);
+          encryptedCount++;
+        } catch (err) {
+          failedFiles.push(
+            `${filePath} (${err instanceof Error ? err.message : String(err)})`,
+          );
+        }
+      }
+
+      report(96, "Locking keys and closing tabs...");
+      this.state.sessionDirtyWriteInProgress = false;
+      this.sessionMainPassword = "";
+      this.lockManager.lockAll();
+      this.syncEngine.clearSyncKey();
+      this.state.settings.vaultLocked = true;
+      this.state.settings.lastBackgroundAt = 0;
+      this.state.sessionActiveUnlocked = false;
+      this.state.sessionUnlockedAt = null;
+      this.detachAllLockedMarkdownViews();
+      await this.savePluginState();
+      this.refreshLockedViews();
+      this.updateStatusBar(this.syncEngine.getStatus());
+      report(100, "Vault locked");
+
+      const notes = [`Vault locked (${encryptedCount} file(s) encrypted).`];
+      if (skippedLarge.length > 0) {
+        notes.push(`Skipped ${skippedLarge.length} file(s) over 15 MiB (kept unencrypted).`);
+      }
+      if (failedFiles.length > 0) {
+        notes.push(`Failed ${failedFiles.length}: ${failedFiles[0]}`);
+      }
+      new Notice(notes.join(" "), skippedLarge.length > 0 || failedFiles.length > 0 ? 8000 : 4000);
+    } finally {
+      this.state.sessionDirtyWriteInProgress = false;
+      this.vaultLockInProgress = false;
+      modal?.finish();
+      this.setProgress(false, 0, "");
+    }
+
+    if (opts?.openMasterPageAfter) {
+      this.openMasterPasswordPage({ showModeStep: false });
+    }
+  }
+
+  async unlockVaultWithPassword(
+    password: string,
+    onProgress: (pct: number, step: string) => void,
+  ): Promise<BootGateUnlockResult> {
+    const header = this.state.settings.bootGateHeader;
+    const vaultScopes = Object.values(this.lockManager.getScopes()).filter(
+      (s) => s.scopeType === "vault",
+    );
+
+    let verified = false;
+    if (header) {
+      onProgress(8, "Verifying master password (Argon2id)...");
+      verified = await verifyBootGatePassword(header, password);
+    }
+
+    const unlockedVaultScopeIds = new Set<string>();
+    for (const vs of vaultScopes) {
+      if (this.lockManager.isScopeUnlocked(vs.scopeId)) {
+        unlockedVaultScopeIds.add(vs.scopeId);
+        verified = true;
+        continue;
+      }
+      try {
+        await this.lockManager.unlockScope(vs.scopeId, password);
+        unlockedVaultScopeIds.add(vs.scopeId);
+        verified = true;
+      } catch {
+        // leave locked if password doesn't match this scope
+      }
+    }
+
+    if (!header && vaultScopes.length === 0) {
+      verified = true;
+    }
+    if (!verified) {
+      return { ok: false, error: "Wrong password." };
+    }
+
+    onProgress(18, "Scanning encrypted vault files...");
+    const cfg = this.getConfigDir();
+    const allFiles = (await this.storage.listVaultFiles()).filter(
+      (f) => !shouldIgnoreVaultPath(f, cfg),
+    );
+    const matching: Array<{ path: string; scopeId: string }> = [];
+    for (const filePath of allFiles) {
+      const abstract = this.app.vault.getAbstractFileByPath(filePath);
+      if (abstract instanceof TFile && abstract.stat.size > MAX_SAFE_ENCRYPT_BYTES + 2 * 1024 * 1024) {
+        continue;
+      }
+      const raw = await this.storage.readBytes(filePath);
+      const det = detectLockStateFromBytes(filePath, raw);
+      if (det.lockState === "locked" && det.scopeId && unlockedVaultScopeIds.has(det.scopeId)) {
+        matching.push({ path: filePath, scopeId: det.scopeId });
+      }
+    }
+
+    const failedByScope = new Set<string>();
+    const total = Math.max(1, matching.length);
+    for (let i = 0; i < matching.length; i++) {
+      const item = matching[i];
+      const pct = 22 + Math.round(((i + 1) / total) * 70);
+      onProgress(pct, `Decrypting ${i + 1}/${matching.length}...`);
+      try {
+        const raw = await this.storage.readBytes(item.path);
+        const dec = await this.lockManager.decryptFileBytesInMemory(item.path, raw);
+        try {
+          await this.storage.writeBytes(item.path, dec.plaintext);
+        } finally {
+          zeroBytes(dec.plaintext);
+        }
+      } catch {
+        failedByScope.add(item.scopeId);
+      }
+    }
+
+    // Remove vault scopes whose encrypted files have all been decrypted back to normal files.
+    for (const scopeId of unlockedVaultScopeIds) {
+      if (!failedByScope.has(scopeId)) {
+        this.lockManager.removeScope(scopeId);
+      }
+    }
+
+    this.sessionMainPassword = password;
+    this.state.settings.vaultLocked = failedByScope.size > 0;
+    this.state.settings.lastBackgroundAt = 0;
+    await this.markSessionLockState(false);
+
+    onProgress(95, "Unlocking sync key...");
+    if (this.state.settings.encryptedBackup !== false) {
+      void this.syncEngine.initializeOrUnlockSyncKey(password).catch(() => undefined);
+    }
+
+    this.refreshLockedViews();
+    this.updateStatusBar(this.syncEngine.getStatus());
+    onProgress(100, "Unlocked");
+
+    if (failedByScope.size > 0) {
+      new Notice("Some vault files could not be decrypted. Check backup and password.", 7000);
+    } else if (matching.length > 0) {
+      new Notice(`Vault unlocked (${matching.length} file(s) decrypted).`);
+    }
+    return { ok: true };
+  }
+
   async lockTarget(scopeType: "vault" | "folder" | "note", targetPath: string): Promise<void> {
+    if (scopeType === "vault") {
+      await this.lockVaultFromHome();
+      return;
+    }
     if (this.syncEngine.getStartupMode() === "read-only") {
       new Notice("Read-only mode disables locking changes.");
       return;
     }
     const label =
-      scopeType === "vault"
-        ? "entire vault"
-        : scopeType === "folder"
-          ? `folder "${targetPath}"`
-          : `file "${targetPath}"`;
+      scopeType === "folder"
+        ? `folder "${targetPath}"`
+        : `file "${targetPath}"`;
 
     const canUseMain =
       this.state.settings.useSamePasswordForLocks && this.sessionMainPassword.length > 0;
@@ -1530,10 +1971,10 @@ export default class AstralSyncPlugin extends Plugin {
           );
           let remoteText = "(deleted remotely)";
           if (row.remoteEntry) {
-            const provider = this.syncEngine.getPrimaryProvider();
-            if (!provider) return;
-            const encBlob = await provider.downloadBlob(row.remoteEntry.remoteObjectId, refSha);
-            const rawRemote = await this.syncEngine.decryptRemoteBlob(encBlob);
+            const { fileBytes: rawRemote } = await this.syncEngine.downloadAndDecryptEntry(
+              row.remoteEntry,
+              refSha,
+            );
             const remDec = await this.lockManager.decryptFileBytesInMemory(
               row.logicalPath,
               rawRemote,

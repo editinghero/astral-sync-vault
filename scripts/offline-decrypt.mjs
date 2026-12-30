@@ -6,6 +6,7 @@
  * Usage:
  *   node scripts/offline-decrypt.mjs <input-file> [output-file]
  *   node scripts/offline-decrypt.mjs <sync-blob-or-manifest> [output-file] --vault-header astralsync.vault.json
+ *   node scripts/offline-decrypt.mjs <pack-blob.asb> --extract-pack <out-dir> --vault-header astralsync.vault.json
  *   node scripts/offline-decrypt.mjs <backup.asexport> --extract-export <out-dir>
  *   echo -n "mypassword" | node scripts/offline-decrypt.mjs <input-file> [output-file] --password-stdin
  *
@@ -18,6 +19,7 @@ import readline from "node:readline";
 import sodium from "libsodium-wrappers-sumo";
 
 const ENVELOPE_MAGIC = new Uint8Array([0x41, 0x53, 0x45, 0x4e, 0x43, 0x00, 0x01, 0x00]);
+const PACK_MAGIC = new Uint8Array([0x41, 0x53, 0x50, 0x4b, 0x00, 0x01, 0x00, 0x00]);
 const ARMOR_BEGIN = "-----BEGIN ASTRALSYNC ENCRYPTED-----";
 const ARMOR_END = "-----END ASTRALSYNC ENCRYPTED-----";
 const NONCE_BYTES = 24;
@@ -171,12 +173,55 @@ function decryptEnvelope(envBytes, dek) {
   return { header, plaintext: concatBytes(...plainChunks) };
 }
 
+function hasPackMagic(bytes) {
+  if (bytes.length < PACK_MAGIC.length) return false;
+  for (let i = 0; i < PACK_MAGIC.length; i++) {
+    if (bytes[i] !== PACK_MAGIC[i]) return false;
+  }
+  return true;
+}
+
+function extractPackToDir(packBytes, outDir) {
+  if (packBytes.length < 12 || !hasPackMagic(packBytes)) {
+    throw new Error("Decrypted payload is not an AstralSync ASPK pack block.");
+  }
+  const entryCount = readUint32BE(packBytes, 8);
+  let off = 12;
+  fs.mkdirSync(outDir, { recursive: true });
+  for (let i = 0; i < entryCount; i++) {
+    if (off + 4 > packBytes.length) throw new Error(`Truncated pack pathLen at index ${i}`);
+    const pathLen = readUint32BE(packBytes, off);
+    off += 4;
+    if (pathLen === 0 || off + pathLen > packBytes.length) throw new Error(`Invalid pack path at index ${i}`);
+    const relPath = new TextDecoder("utf-8", { fatal: true }).decode(packBytes.subarray(off, off + pathLen));
+    off += pathLen;
+    const safeRel = relPath.replace(/\\/g, "/").replace(/^\/+/, "");
+    if (!safeRel || safeRel.split("/").some((s) => s === "..")) {
+      throw new Error(`Refusing path traversal in pack: ${relPath}`);
+    }
+    if (off + 4 > packBytes.length) throw new Error(`Truncated pack dataLen at index ${i}`);
+    const dataLen = readUint32BE(packBytes, off);
+    off += 4;
+    if (off + dataLen > packBytes.length) throw new Error(`Truncated pack data at index ${i}`);
+    const data = packBytes.subarray(off, off + dataLen);
+    off += dataLen;
+    const dest = path.join(outDir, safeRel);
+    fs.mkdirSync(path.dirname(dest), { recursive: true });
+    fs.writeFileSync(dest, data);
+  }
+  if (off !== packBytes.length) {
+    throw new Error(`Unexpected trailing bytes in pack: ${packBytes.length - off}`);
+  }
+  return entryCount;
+}
+
 function parseArgs(argv) {
-  const args = { input: "", output: "", vaultHeader: "", extractDir: "", passwordStdin: false };
+  const args = { input: "", output: "", vaultHeader: "", extractDir: "", extractPackDir: "", passwordStdin: false };
   const positional = [];
   for (let i = 0; i < argv.length; i++) {
     if (argv[i] === "--vault-header") args.vaultHeader = argv[++i] ?? "";
     else if (argv[i] === "--extract-export") args.extractDir = argv[++i] ?? "";
+    else if (argv[i] === "--extract-pack") args.extractPackDir = argv[++i] ?? "";
     else if (argv[i] === "--password-stdin") args.passwordStdin = true;
     else positional.push(argv[i]);
   }
@@ -190,7 +235,7 @@ async function main() {
   const args = parseArgs(process.argv.slice(2));
   if (!args.input) {
     process.stderr.write(
-      "Usage: node scripts/offline-decrypt.mjs <input-file> [output-file] [--vault-header astralsync.vault.json] [--extract-export <dir>] [--password-stdin]\n",
+      "Usage: node scripts/offline-decrypt.mjs <input-file> [output-file] [--vault-header astralsync.vault.json] [--extract-pack <dir>] [--extract-export <dir>] [--password-stdin]\n",
     );
     process.exit(1);
   }
@@ -217,7 +262,10 @@ async function main() {
   try {
     const { plaintext } = decryptEnvelope(envBytes, dek);
     try {
-      if (args.extractDir) {
+      if (args.extractPackDir) {
+        const count = extractPackToDir(plaintext, args.extractPackDir);
+        process.stderr.write(`Extracted ${count} packed file(s) to ${args.extractPackDir}\n`);
+      } else if (args.extractDir) {
         if (header.purpose !== "export-archive") {
           throw new Error(`Expected export-archive, got ${header.purpose}`);
         }
@@ -237,6 +285,9 @@ async function main() {
         fs.mkdirSync(path.dirname(path.resolve(args.output)), { recursive: true });
         fs.writeFileSync(args.output, plaintext);
         process.stderr.write(`Decrypted (${header.purpose}, ${plaintext.length} bytes) -> ${args.output}\n`);
+        if (hasPackMagic(plaintext)) {
+          process.stderr.write("Note: This blob is an ASPK small-file pack block. Re-run with --extract-pack <dir> to extract individual files.\n");
+        }
       } else {
         process.stdout.write(plaintext);
       }

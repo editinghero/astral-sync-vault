@@ -469,7 +469,8 @@ test("Google Drive OAuth PKCE, refresh rotation, full SyncEngine push/pull, resu
   await eng1.initializeOrUnlockSyncKey("drive-master-pw");
   const pushed = await eng1.pushLocal({ manual: true });
   assert.equal(pushed.pushed, true);
-  assert.equal(pushed.uploadedBlobCount, 2);
+  // Both small files (<= 10 KiB) pack into 1 encrypted ASPK block wrapped in ASENC.
+  assert.equal(pushed.uploadedBlobCount, 1);
 
   // Remote folder must contain only opaque names (no note paths)
   const names = server.listNamesInFolder();

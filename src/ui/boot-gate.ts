@@ -34,20 +34,29 @@ export function getBootRemainingLockMs(state: BootLockoutState, nowMs: number): 
   return Math.max(0, state.lockoutUntil - nowMs);
 }
 
+export interface BootGateUnlockResult {
+  ok: boolean;
+  error?: string;
+}
+
 /**
- * Pure full-screen startup overlay (does NOT extend Obsidian's Modal class,
- * so no close/X button is ever created or rendered anywhere).
+ * Full-screen closeable master password & mode page.
  *
- * Step 1 (when encrypted backup is enabled): Master password -> Next.
- *   Unlocks sync key and holds the master password in session memory so push/pull
- *   and device locking/unlocking share the same flow (3 wrong tries -> 60s wait).
- * Step 2 (same full-screen overlay, no close button): Choose Edit, Pull, or Read-only.
+ * Users can close this page anytime and re-open it from the Home tab Unlock
+ * button, File Explorer strip, or command palette. When unlocking with the
+ * master password, a live encryption/decryption progress bar is displayed
+ * inside the card while vault-locked files are decrypted.
  */
 export class BootGateOverlay {
   private readonly getHeader: () => BootGateHeader | null;
   private readonly getLockoutState: () => BootLockoutState;
   private readonly saveLockoutState: (next: BootLockoutState) => Promise<void>;
+  private readonly onVerifyAndUnlock?: (
+    password: string,
+    onProgress: (pct: number, step: string) => void,
+  ) => Promise<BootGateUnlockResult>;
   private readonly onComplete: (result: { password: string; mode: StartupMode }) => void;
+  private readonly onClose?: () => void;
 
   private rootEl: HTMLElement | null = null;
   private guardObserver: MutationObserver | null = null;
@@ -57,17 +66,25 @@ export class BootGateOverlay {
   private verifiedPassword = "";
   private showModeStep = true;
   private active = false;
+  private unlockInProgress = false;
 
   constructor(opts: {
     getHeader: () => BootGateHeader | null;
     getLockoutState: () => BootLockoutState;
     saveLockoutState: (next: BootLockoutState) => Promise<void>;
+    onVerifyAndUnlock?: (
+      password: string,
+      onProgress: (pct: number, step: string) => void,
+    ) => Promise<BootGateUnlockResult>;
     onComplete: (result: { password: string; mode: StartupMode }) => void;
+    onClose?: () => void;
   }) {
     this.getHeader = opts.getHeader;
     this.getLockoutState = opts.getLockoutState;
     this.saveLockoutState = opts.saveLockoutState;
+    this.onVerifyAndUnlock = opts.onVerifyAndUnlock;
     this.onComplete = opts.onComplete;
+    this.onClose = opts.onClose;
   }
 
   isLocked(): boolean {
@@ -78,6 +95,7 @@ export class BootGateOverlay {
     const needPw = opts?.requirePassword ?? Boolean(this.getHeader());
     this.showModeStep = opts?.showModeStep ?? true;
     this.verifiedPassword = "";
+    this.unlockInProgress = false;
     this.step = needPw ? "password" : "mode";
     this.active = true;
     this.hideAppBehind(true);
@@ -87,6 +105,7 @@ export class BootGateOverlay {
 
   destroy(): void {
     this.active = false;
+    this.unlockInProgress = false;
     this.verifiedPassword = "";
     this.clearTimersAndGuards();
     if (this.rootEl) {
@@ -146,6 +165,9 @@ export class BootGateOverlay {
         if (ev.key === "Escape") {
           ev.preventDefault();
           ev.stopPropagation();
+          if (!this.unlockInProgress) {
+            this.dismiss();
+          }
         }
       };
       document.addEventListener("keydown", this.keyGuard, true);
@@ -178,10 +200,20 @@ export class BootGateOverlay {
   }
 
   private renderPasswordStep(card: HTMLElement): void {
-    card.createEl("h2", { text: "AstralSync" });
+    const headerRow = card.createDiv({ cls: "astralsync-boot-header" });
+    headerRow.createEl("h2", { text: "AstralSync" });
+    const closeBtn = headerRow.createEl("button", {
+      cls: "astralsync-boot-close-btn",
+      text: "Close",
+      attr: { type: "button", "aria-label": "Close master password page" },
+    });
+    closeBtn.addEventListener("click", () => {
+      if (!this.unlockInProgress) this.dismiss();
+    });
+
     card.createEl("p", {
       cls: "astralsync-action-desc",
-      text: "Enter your master password to continue.",
+      text: "Enter your master password to unlock the vault.",
     });
 
     const input = card.createEl("input", {
@@ -202,14 +234,28 @@ export class BootGateOverlay {
       }, 220);
     });
 
+    const progressWrap = card.createDiv({ cls: "astralsync-progress-wrap" });
+    progressWrap.hide();
+    const progressBar = progressWrap.createDiv({ cls: "astralsync-progress-bar" });
+    const progressFill = progressBar.createDiv({ cls: "astralsync-progress-fill" });
+    const progressText = progressWrap.createDiv({ cls: "astralsync-progress-text" });
+
+    const setProgress = (pct: number, step: string) => {
+      progressWrap.show();
+      const clamped = Math.max(0, Math.min(100, Math.round(pct)));
+      progressFill.setCssProps({ width: `${clamped}%` });
+      progressText.setText(`${clamped}% - ${step}`);
+    };
+
     const status = card.createDiv({ cls: "astralsync-boot-status" });
     const nextBtn = card.createEl("button", {
       cls: "mod-cta astralsync-boot-btn",
-      text: "Next",
+      text: "Unlock",
       attr: { type: "button" },
     });
 
     const refreshLockoutUi = () => {
+      if (this.unlockInProgress) return true;
       const st = this.getLockoutState();
       const remMs = getBootRemainingLockMs(st, Date.now());
       if (remMs > 0) {
@@ -224,7 +270,7 @@ export class BootGateOverlay {
       const used = st.lockoutUntil > 0 ? 0 : st.failedAttempts;
       if (used > 0) {
         status.textContent = `Wrong password. ${BOOT_MAX_ATTEMPTS - used} attempt(s) left.`;
-      } else if (!status.textContent.startsWith("Verifying")) {
+      } else if (!status.textContent.startsWith("Verifying") && !status.textContent.startsWith("Wrong")) {
         status.textContent = "";
       }
       return false;
@@ -237,24 +283,44 @@ export class BootGateOverlay {
     }, 500);
 
     const attemptNext = async () => {
-      if (!this.active || this.step !== "password") return;
+      if (!this.active || this.step !== "password" || this.unlockInProgress) return;
       if (refreshLockoutUi()) return;
       const pw = input.value;
       if (!pw) {
         status.textContent = "Enter your master password.";
         return;
       }
-      const header = this.getHeader();
-      if (!header) {
-        this.finishWith(pw, "edit");
-        return;
-      }
+
+      this.unlockInProgress = true;
       input.disabled = true;
       nextBtn.disabled = true;
-      status.textContent = "Verifying...";
+      closeBtn.disabled = true;
+      status.textContent = "";
+      setProgress(5, "Verifying master password (Argon2id)...");
 
-      const ok = await verifyBootGatePassword(header, pw);
+      let ok = false;
+      let errMsg = "";
+      try {
+        if (this.onVerifyAndUnlock) {
+          const res = await this.onVerifyAndUnlock(pw, setProgress);
+          ok = res.ok;
+          errMsg = res.error ?? "";
+        } else {
+          const header = this.getHeader();
+          if (!header) {
+            ok = true;
+          } else {
+            ok = await verifyBootGatePassword(header, pw);
+          }
+          if (ok) setProgress(100, "Unlocked");
+        }
+      } catch (err) {
+        ok = false;
+        errMsg = err instanceof Error ? err.message : String(err);
+      }
+
       if (ok) {
+        this.unlockInProgress = false;
         await this.saveLockoutState({ failedAttempts: 0, lockoutUntil: 0 });
         this.verifiedPassword = pw;
         if (this.showModeStep) {
@@ -266,6 +332,9 @@ export class BootGateOverlay {
         return;
       }
 
+      this.unlockInProgress = false;
+      progressWrap.hide();
+      closeBtn.disabled = false;
       input.value = "";
       const st = this.getLockoutState();
       const res = recordBootFailure(st, Date.now());
@@ -273,7 +342,9 @@ export class BootGateOverlay {
       if (res.lockedOut) {
         status.textContent = "Too many wrong attempts. Locked for 60s.";
       } else {
-        status.textContent = `Wrong password. ${res.attemptsLeft} attempt(s) left.`;
+        status.textContent = errMsg
+          ? `${errMsg} (${res.attemptsLeft} attempt(s) left.)`
+          : `Wrong password. ${res.attemptsLeft} attempt(s) left.`;
         input.disabled = false;
         nextBtn.disabled = false;
         input.focus();
@@ -291,7 +362,14 @@ export class BootGateOverlay {
   }
 
   private renderModeStep(card: HTMLElement): void {
-    card.createEl("h2", { text: "Choose mode" });
+    const headerRow = card.createDiv({ cls: "astralsync-boot-header" });
+    headerRow.createEl("h2", { text: "Choose mode" });
+    const closeBtn = headerRow.createEl("button", {
+      cls: "astralsync-boot-close-btn",
+      text: "Close",
+      attr: { type: "button", "aria-label": "Close mode picker" },
+    });
+    closeBtn.addEventListener("click", () => this.finishWith(this.verifiedPassword, "edit"));
     const list = card.createDiv({ cls: "astralsync-startup-list" });
 
     const modes: Array<{ mode: StartupMode; title: string; desc: string; cta?: boolean }> = [
@@ -333,5 +411,10 @@ export class BootGateOverlay {
   private finishWith(password: string, mode: StartupMode): void {
     this.destroy();
     this.onComplete({ password, mode });
+  }
+
+  private dismiss(): void {
+    this.destroy();
+    this.onClose?.();
   }
 }

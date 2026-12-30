@@ -10,7 +10,19 @@ import type {
   SyncVaultHeader,
 } from "../types";
 import { isMarkdownPath, utf8Decode, utf8Encode } from "../crypto/encoding";
-import { MAX_SAFE_ENCRYPT_BYTES } from "../types";
+import {
+  MAX_SAFE_ENCRYPT_BYTES,
+  PACK_MAX_BYTES,
+  PACK_TARGET_BYTES,
+  SMALL_FILE_PACK_THRESHOLD_BYTES,
+} from "../types";
+import {
+  buildPack,
+  estimatePackedEntrySize,
+  extractFileFromPack,
+  PACK_HEADER_BYTES,
+  type PackInputEntry,
+} from "../crypto/pack";
 import {
   blake2b256Hex,
   createSyncVaultHeader,
@@ -109,6 +121,9 @@ export class SyncEngine {
   private readonly onStatusChange?: (status: SyncStatus, message?: string) => void;
   private readonly nowFn: () => number;
   private readonly getConfigDir: () => string;
+  private readonly packThresholdBytes: number;
+  private readonly packTargetBytes: number;
+  private readonly packMaxBytes: number;
 
   private primaryProvider: SyncProvider | null = null;
   private secondaryProvider: SyncProvider | null = null;
@@ -129,6 +144,9 @@ export class SyncEngine {
     onStatusChange?: (status: SyncStatus, message?: string) => void;
     nowFn?: () => number;
     getConfigDir: () => string;
+    packThresholdBytes?: number;
+    packTargetBytes?: number;
+    packMaxBytes?: number;
   }) {
     this.storage = opts.storage;
     this.lockManager = opts.lockManager;
@@ -140,6 +158,9 @@ export class SyncEngine {
     this.onStatusChange = opts.onStatusChange;
     this.nowFn = opts.nowFn ?? (() => Date.now());
     this.getConfigDir = opts.getConfigDir;
+    this.packThresholdBytes = opts.packThresholdBytes ?? SMALL_FILE_PACK_THRESHOLD_BYTES;
+    this.packTargetBytes = opts.packTargetBytes ?? PACK_TARGET_BYTES;
+    this.packMaxBytes = opts.packMaxBytes ?? PACK_MAX_BYTES;
   }
 
   setProviders(primary: SyncProvider | null, secondary: SyncProvider | null): void {
@@ -347,6 +368,160 @@ export class SyncEngine {
 
   async decryptRemoteBlob(remoteBytes: Uint8Array): Promise<Uint8Array> {
     return this.decryptBlobBytes(remoteBytes);
+  }
+
+  /**
+   * Downloads and decrypts one logical file entry from the primary provider.
+   * Supports both individual encrypted blobs and entries packed inside encrypted
+   * ASPK multi-file blocks, verifying byte length and BLAKE2b-256 hash when present.
+   */
+  async downloadAndDecryptEntry(
+    entry: SyncFileEntry,
+    refSha?: string,
+    packCache?: Map<string, Uint8Array>,
+  ): Promise<{ fileBytes: Uint8Array; rawRemoteBlob?: Uint8Array }> {
+    const provider = this.primaryProvider;
+    if (!provider) throw new Error("No primary provider configured.");
+
+    const isPacked = entry.packOffset !== undefined;
+    if (isPacked && packCache) {
+      const cached = packCache.get(entry.remoteObjectId);
+      if (cached) {
+        const extracted = extractFileFromPack(
+          cached,
+          entry.logicalPath,
+          entry.plainSize,
+          entry.packOffset,
+        );
+        await this.verifyEntryHash(extracted, entry);
+        return { fileBytes: extracted };
+      }
+    }
+
+    const remoteRawBlob = await provider.downloadBlob(entry.remoteObjectId, refSha);
+    const decrypted = await this.decryptBlobBytes(remoteRawBlob);
+
+    if (isPacked) {
+      try {
+        if (packCache) {
+          packCache.set(entry.remoteObjectId, decrypted);
+        }
+        const extracted = extractFileFromPack(
+          decrypted,
+          entry.logicalPath,
+          entry.plainSize,
+          entry.packOffset,
+        );
+        await this.verifyEntryHash(extracted, entry);
+        return { fileBytes: extracted };
+      } catch (err) {
+        if (!packCache) zeroBytes(decrypted);
+        throw err;
+      } finally {
+        if (!packCache) zeroBytes(decrypted);
+      }
+    }
+
+    await this.verifyEntryHash(decrypted, entry);
+    return { fileBytes: decrypted, rawRemoteBlob: remoteRawBlob };
+  }
+
+  private async verifyEntryHash(bytes: Uint8Array, entry: SyncFileEntry): Promise<void> {
+    if (!/^[0-9a-f]{64}$/i.test(entry.contentHash)) return;
+    const actual = await blake2b256Hex(bytes);
+    if (actual !== entry.contentHash.toLowerCase()) {
+      throw new Error(
+        `Integrity check failed for "${entry.logicalPath}" (BLAKE2b-256 mismatch). Remote data may be corrupted.`,
+      );
+    }
+  }
+
+  private async saveEntryBaseSnapshot(
+    entry: SyncFileEntry,
+    fileBytes: Uint8Array,
+    rawRemoteBlob?: Uint8Array,
+  ): Promise<void> {
+    if (entry.packOffset !== undefined || !rawRemoteBlob) {
+      const singleEnc = await this.encryptBlobBytes(fileBytes);
+      await this.storage.saveEncryptedBaseSnapshot(entry.contentHash, singleEnc);
+      return;
+    }
+    await this.storage.saveEncryptedBaseSnapshot(entry.contentHash, rawRemoteBlob);
+  }
+
+  private async buildAndEncryptSmallFilePacks(opts: {
+    items: Array<{ logicalPath: string; snap: LocalFileSnapshot }>;
+    newBlobs: Record<string, Uint8Array>;
+    retainedObjectIds: Set<string>;
+    manifestFiles: Record<string, SyncFileEntry>;
+    saveBaseSnapshots: boolean;
+    onPackProgress?: (packIndex: number, totalPacksEstimate: number, fileCount: number) => void;
+  }): Promise<void> {
+    if (opts.items.length === 0) return;
+
+    const sorted = [...opts.items].sort((a, b) => a.logicalPath.localeCompare(b.logicalPath));
+    const batches: Array<Array<{ logicalPath: string; snap: LocalFileSnapshot }>> = [];
+    let currentBatch: Array<{ logicalPath: string; snap: LocalFileSnapshot }> = [];
+    let currentSize = PACK_HEADER_BYTES;
+
+    for (const item of sorted) {
+      const entrySize = estimatePackedEntrySize(item.logicalPath, item.snap.plainSize);
+      if (
+        currentBatch.length > 0 &&
+        (currentSize + entrySize > this.packMaxBytes || currentSize >= this.packTargetBytes)
+      ) {
+        batches.push(currentBatch);
+        currentBatch = [];
+        currentSize = PACK_HEADER_BYTES;
+      }
+      currentBatch.push(item);
+      currentSize += entrySize;
+    }
+    if (currentBatch.length > 0) batches.push(currentBatch);
+
+    for (let bi = 0; bi < batches.length; bi++) {
+      const batch = batches[bi];
+      opts.onPackProgress?.(bi + 1, batches.length, batch.length);
+
+      const packInputs: PackInputEntry[] = [];
+      const snapByPath = new Map<string, LocalFileSnapshot>();
+      for (const item of batch) {
+        const rawBytes = await this.storage.readBytes(item.logicalPath);
+        if (opts.saveBaseSnapshots) {
+          const singleEnc = await this.encryptBlobBytes(rawBytes);
+          await this.storage.saveEncryptedBaseSnapshot(item.snap.contentHash, singleEnc);
+        }
+        packInputs.push({ logicalPath: item.logicalPath, data: rawBytes });
+        snapByPath.set(item.logicalPath, item.snap);
+      }
+
+      const { packBytes, locations } = buildPack(packInputs);
+      let encPack: Uint8Array;
+      try {
+        encPack = await this.encryptBlobBytes(packBytes);
+      } finally {
+        zeroBytes(packBytes);
+        for (const p of packInputs) zeroBytes(p.data);
+      }
+
+      const remoteObjectId = `obj/${await randomIdHex(16)}.asb`;
+      opts.newBlobs[remoteObjectId] = encPack;
+      opts.retainedObjectIds.add(remoteObjectId);
+
+      for (const [logicalPath, loc] of locations.entries()) {
+        const snap = snapByPath.get(logicalPath)!;
+        opts.manifestFiles[logicalPath] = {
+          logicalPath,
+          remoteObjectId,
+          contentHash: snap.contentHash,
+          plainSize: snap.plainSize,
+          lockState: snap.lockState,
+          ...(snap.lockScopeId ? { lockScopeId: snap.lockScopeId } : {}),
+          packOffset: loc.packOffset,
+          packLength: loc.packLength,
+        };
+      }
+    }
   }
 
   private async decryptBlobBytes(remoteBytes: Uint8Array): Promise<Uint8Array> {
@@ -557,36 +732,45 @@ export class SyncEngine {
     const nextBaseFiles: Record<string, SyncFileEntry> = {
       ...(baseManifest?.files ?? {}),
     };
+    const packCache = new Map<string, Uint8Array>();
 
-    for (const row of check.diffRows) {
-      const isSafeRemoteChange =
-        (row.changeType === "added" || row.changeType === "edited") &&
-        (row.localStatus === "absent" || row.localStatus === "unchanged") &&
-        row.remoteEntry &&
-        !row.requiresConfirmation;
+    try {
+      for (const row of check.diffRows) {
+        const isSafeRemoteChange =
+          (row.changeType === "added" || row.changeType === "edited") &&
+          (row.localStatus === "absent" || row.localStatus === "unchanged") &&
+          row.remoteEntry &&
+          !row.requiresConfirmation;
 
-      if (!isSafeRemoteChange || !row.remoteEntry) {
-        queued.push(row);
-        continue;
+        if (!isSafeRemoteChange || !row.remoteEntry) {
+          queued.push(row);
+          continue;
+        }
+
+        const { fileBytes: localBytes, rawRemoteBlob } = await this.downloadAndDecryptEntry(
+          row.remoteEntry,
+          undefined,
+          packCache,
+        );
+        let backupPath = "";
+        if (await this.storage.exists(row.logicalPath)) {
+          backupPath = await this.storage.backupFile(row.logicalPath, "auto-drive");
+        }
+        await this.storage.writeBytes(row.logicalPath, localBytes);
+        // Save individual encrypted base snapshot for future 3-way merges
+        await this.saveEntryBaseSnapshot(row.remoteEntry, localBytes, rawRemoteBlob);
+        nextBaseFiles[row.logicalPath] = row.remoteEntry;
+        autoApplied.push(row.logicalPath);
+        pending.lastAutoApplied.unshift({
+          logicalPath: row.logicalPath,
+          changeType: row.changeType,
+          appliedAt: new Date(this.nowFn()).toISOString(),
+          backupPath,
+        });
       }
-
-      const remoteRawBlob = await provider.downloadBlob(row.remoteEntry.remoteObjectId);
-      const localBytes = await this.decryptBlobBytes(remoteRawBlob);
-      let backupPath = "";
-      if (await this.storage.exists(row.logicalPath)) {
-        backupPath = await this.storage.backupFile(row.logicalPath, "auto-drive");
-      }
-      await this.storage.writeBytes(row.logicalPath, localBytes);
-      // Save encrypted base snapshot for future 3-way merges
-      await this.storage.saveEncryptedBaseSnapshot(row.remoteEntry.contentHash, remoteRawBlob);
-      nextBaseFiles[row.logicalPath] = row.remoteEntry;
-      autoApplied.push(row.logicalPath);
-      pending.lastAutoApplied.unshift({
-        logicalPath: row.logicalPath,
-        changeType: row.changeType,
-        appliedAt: new Date(this.nowFn()).toISOString(),
-        backupPath,
-      });
+    } finally {
+      for (const buf of packCache.values()) zeroBytes(buf);
+      packCache.clear();
     }
 
     pending.lastAutoApplied = pending.lastAutoApplied.slice(0, 100);
@@ -638,12 +822,12 @@ export class SyncEngine {
         }
         delete nextBaseFiles[row.logicalPath];
       } else {
-        const provider = this.primaryProvider;
-        if (!provider) throw new Error("No primary provider configured.");
-        const encryptedBlob = await provider.downloadBlob(row.remoteEntry.remoteObjectId, opts.refSha);
-        const bytes = await this.decryptBlobBytes(encryptedBlob);
+        const { fileBytes: bytes, rawRemoteBlob } = await this.downloadAndDecryptEntry(
+          row.remoteEntry,
+          opts.refSha,
+        );
         await this.storage.writeBytes(row.logicalPath, bytes);
-        await this.storage.saveEncryptedBaseSnapshot(row.remoteEntry.contentHash, encryptedBlob);
+        await this.saveEntryBaseSnapshot(row.remoteEntry, bytes, rawRemoteBlob);
         if (row.previousPath && row.previousPath !== row.logicalPath) {
           if (await this.storage.exists(row.previousPath)) {
             await this.storage.backupFile(row.previousPath, "rename-move");
@@ -669,10 +853,10 @@ export class SyncEngine {
       if (!row.remoteEntry) {
         return { applied: true, message: "Remote deleted the file; kept local copy." };
       }
-      const provider = this.primaryProvider;
-      if (!provider) throw new Error("No primary provider configured.");
-      const encryptedBlob = await provider.downloadBlob(row.remoteEntry.remoteObjectId, opts.refSha);
-      const bytes = await this.decryptBlobBytes(encryptedBlob);
+      const { fileBytes: bytes } = await this.downloadAndDecryptEntry(
+        row.remoteEntry,
+        opts.refSha,
+      );
       const copyPath = buildConflictCopyPath(
         row.logicalPath,
         remoteManifest.deviceName,
@@ -693,10 +877,10 @@ export class SyncEngine {
         message: "Cannot text-merge against a deleted remote file. Choose Keep Local or Use Remote.",
       };
     }
-    const provider = this.primaryProvider;
-    if (!provider) throw new Error("No primary provider configured.");
-    const remoteEncryptedBlob = await provider.downloadBlob(row.remoteEntry.remoteObjectId, opts.refSha);
-    const remoteDiskBytes = await this.decryptBlobBytes(remoteEncryptedBlob);
+    const { fileBytes: remoteDiskBytes } = await this.downloadAndDecryptEntry(
+      row.remoteEntry,
+      opts.refSha,
+    );
     const localDiskBytes = await this.storage.readBytes(row.logicalPath);
 
     const localDet = detectLockStateFromBytes(row.logicalPath, localDiskBytes);
@@ -915,16 +1099,68 @@ export class SyncEngine {
       const retainedObjectIds = new Set<string>();
       const manifestFiles: Record<string, SyncFileEntry> = {};
 
+      const encryptedSync = this.isEncryptedSync();
       const entries = Object.entries(localFiles);
       const total = Math.max(1, entries.length);
       let processed = 0;
 
+      // Group existing packed base entries by remoteObjectId so clean packs can be reused untouched.
+      const basePackMembers = new Map<string, SyncFileEntry[]>();
+      if (encryptedSync && baseManifest) {
+        for (const baseEntry of Object.values(baseManifest.files)) {
+          if (baseEntry.packOffset === undefined) continue;
+          const list = basePackMembers.get(baseEntry.remoteObjectId) ?? [];
+          list.push(baseEntry);
+          basePackMembers.set(baseEntry.remoteObjectId, list);
+        }
+      }
+
+      const cleanPackIds = new Set<string>();
+      for (const [packId, members] of basePackMembers.entries()) {
+        const allMatch = members.every((m) => {
+          const snap = localFiles[m.logicalPath];
+          return (
+            snap !== undefined &&
+            snap.plainSize <= this.packThresholdBytes &&
+            m.contentHash === snap.contentHash &&
+            m.plainSize === snap.plainSize &&
+            m.lockState === snap.lockState &&
+            m.lockScopeId === snap.lockScopeId
+          );
+        });
+        if (allMatch) {
+          cleanPackIds.add(packId);
+          retainedObjectIds.add(packId);
+          for (const m of members) {
+            manifestFiles[m.logicalPath] = m;
+          }
+        }
+      }
+
+      const smallFilesToPack: Array<{ logicalPath: string; snap: LocalFileSnapshot }> = [];
+
       for (const [logicalPath, snap] of entries) {
         processed++;
-        const pct = 30 + Math.round((processed / total) * 40);
+        const pct = 30 + Math.round((processed / total) * 35);
+        if (encryptedSync && snap.plainSize <= this.packThresholdBytes) {
+          const baseEntry = baseManifest?.files[logicalPath];
+          if (
+            baseEntry &&
+            baseEntry.packOffset !== undefined &&
+            cleanPackIds.has(baseEntry.remoteObjectId)
+          ) {
+            onProgress?.(pct, `Unchanged ${processed}/${entries.length}`);
+            continue;
+          }
+          smallFilesToPack.push({ logicalPath, snap });
+          onProgress?.(pct, `Queued ${processed}/${entries.length}`);
+          continue;
+        }
+
         const baseEntry = baseManifest?.files[logicalPath];
         if (
           baseEntry &&
+          baseEntry.packOffset === undefined &&
           baseEntry.contentHash === snap.contentHash &&
           baseEntry.plainSize === snap.plainSize &&
           baseEntry.lockState === snap.lockState &&
@@ -938,7 +1174,7 @@ export class SyncEngine {
         }
         onProgress?.(pct, `Encrypting ${processed}/${entries.length}`);
         const rawBytes = await this.storage.readBytes(logicalPath);
-        if (this.isEncryptedSync() && rawBytes.byteLength > MAX_SAFE_ENCRYPT_BYTES) {
+        if (encryptedSync && rawBytes.byteLength > MAX_SAFE_ENCRYPT_BYTES) {
           const mib = (rawBytes.byteLength / (1024 * 1024)).toFixed(1);
           throw new Error(
             `"${logicalPath}" is ${mib} MiB (above the 15 MiB safe mobile encryption limit). Use unencrypted backup or move large files/databases out of this vault.`,
@@ -958,6 +1194,20 @@ export class SyncEngine {
           lockState: snap.lockState,
           ...(snap.lockScopeId ? { lockScopeId: snap.lockScopeId } : {}),
         };
+      }
+
+      if (smallFilesToPack.length > 0) {
+        await this.buildAndEncryptSmallFilePacks({
+          items: smallFilesToPack,
+          newBlobs,
+          retainedObjectIds,
+          manifestFiles,
+          saveBaseSnapshots: true,
+          onPackProgress: (bi, bt, count) => {
+            const pct = 65 + Math.round((bi / Math.max(1, bt)) * 12);
+            onProgress?.(pct, `Encrypting block ${bi}/${bt} (${count} files)`);
+          },
+        });
       }
 
       onProgress?.(78, "Encrypting file index...");
@@ -1067,7 +1317,13 @@ export class SyncEngine {
     const retainedObjectIds = new Set<string>();
     const backupFiles: Record<string, SyncFileEntry> = {};
 
+    const smallFilesToPack: Array<{ logicalPath: string; snap: LocalFileSnapshot }> = [];
+
     for (const [logicalPath, snap] of Object.entries(localFiles)) {
+      if (this.isEncryptedSync() && snap.plainSize <= this.packThresholdBytes) {
+        smallFilesToPack.push({ logicalPath, snap });
+        continue;
+      }
       const rawBytes = await this.storage.readBytes(logicalPath);
       if (this.isEncryptedSync() && rawBytes.byteLength > MAX_SAFE_ENCRYPT_BYTES) {
         const mib = (rawBytes.byteLength / (1024 * 1024)).toFixed(1);
@@ -1087,6 +1343,16 @@ export class SyncEngine {
         lockState: snap.lockState,
         ...(snap.lockScopeId ? { lockScopeId: snap.lockScopeId } : {}),
       };
+    }
+
+    if (smallFilesToPack.length > 0) {
+      await this.buildAndEncryptSmallFilePacks({
+        items: smallFilesToPack,
+        newBlobs,
+        retainedObjectIds,
+        manifestFiles: backupFiles,
+        saveBaseSnapshots: false,
+      });
     }
     const backupManifest: SyncManifest = {
       ...manifest,

@@ -53,6 +53,8 @@ export class AstralSyncSettingTab extends PluginSettingTab {
         return s.promptStartupMode;
       case "idleLockMinutes":
         return s.idleLockMinutes;
+      case "backgroundAutoLockMinutes":
+        return s.backgroundAutoLockMinutes ?? 10;
       case "useSamePasswordForLocks":
         return s.useSamePasswordForLocks;
       case "primaryProvider":
@@ -90,6 +92,11 @@ export class AstralSyncSettingTab extends PluginSettingTab {
       case "idleLockMinutes":
         s.idleLockMinutes = Math.max(0, Math.floor(Number(value) || 0));
         await this.plugin.savePluginState();
+        break;
+      case "backgroundAutoLockMinutes":
+        s.backgroundAutoLockMinutes = Math.max(0, Math.floor(Number(value) || 0));
+        await this.plugin.savePluginState();
+        this.plugin.rescheduleBackgroundAutoLock();
         break;
       case "useSamePasswordForLocks":
         s.useSamePasswordForLocks = Boolean(value);
@@ -213,11 +220,22 @@ export class AstralSyncSettingTab extends PluginSettingTab {
         },
         {
           name: "Auto-lock when idle (minutes)",
-          desc: "Re-locks unlocked notes/folders in memory after inactivity. Set 0 to disable. Closing Obsidian always locks everything.",
+          desc: "Re-locks custom-locked notes/folders in memory after inactivity. Set 0 to disable.",
           control: {
             type: "number",
             key: "idleLockMinutes",
             defaultValue: 2,
+            min: 0,
+            step: 1,
+          },
+        },
+        {
+          name: "Auto-lock vault in background (minutes)",
+          desc: "Encrypts and locks the vault after being in the background for this long (default 10). Set 0 to disable. If the OS fully kills the app while unlocked, files cannot be encrypted until reopened (master password page is shown after 10 min).",
+          control: {
+            type: "number",
+            key: "backgroundAutoLockMinutes",
+            defaultValue: 10,
             min: 0,
             step: 1,
           },

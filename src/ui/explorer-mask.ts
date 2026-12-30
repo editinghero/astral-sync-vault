@@ -24,9 +24,11 @@ export class ExplorerMaskManager {
   private readonly getStatusText: () => string;
   private readonly getStatusClass: () => string;
   private readonly getActionLabel: () => string;
+  private readonly getIsVaultLocked?: () => boolean;
   private readonly onClickLockedScope: (scope: LockScopeRecord, clickedPath: string) => void;
   private readonly onOpenHome: () => void;
   private readonly onPrimaryAction: () => void;
+  private readonly onUnlockVault?: () => void;
 
   private observer: MutationObserver | null = null;
   private rafPending = false;
@@ -38,18 +40,22 @@ export class ExplorerMaskManager {
     getStatusText: () => string;
     getStatusClass: () => string;
     getActionLabel: () => string;
+    getIsVaultLocked?: () => boolean;
     onClickLockedScope: (scope: LockScopeRecord, clickedPath: string) => void;
     onOpenHome: () => void;
     onPrimaryAction: () => void;
+    onUnlockVault?: () => void;
   }) {
     this.app = opts.app;
     this.lockManager = opts.lockManager;
     this.getStatusText = opts.getStatusText;
     this.getStatusClass = opts.getStatusClass;
     this.getActionLabel = opts.getActionLabel;
+    this.getIsVaultLocked = opts.getIsVaultLocked;
     this.onClickLockedScope = opts.onClickLockedScope;
     this.onOpenHome = opts.onOpenHome;
     this.onPrimaryAction = opts.onPrimaryAction;
+    this.onUnlockVault = opts.onUnlockVault;
   }
 
   attach(): void {
@@ -184,15 +190,27 @@ export class ExplorerMaskManager {
 
       const actions = strip.createSpan({ cls: "astralsync-strip-actions" });
 
-      const syncBtn = actions.createEl("button", {
-        cls: "astralsync-strip-btn",
-        text: this.getActionLabel(),
-        attr: { type: "button" },
-      });
-      syncBtn.addEventListener("click", (ev) => {
-        ev.stopPropagation();
-        this.onPrimaryAction();
-      });
+      if (this.getIsVaultLocked?.() && this.onUnlockVault) {
+        const unlockBtn = actions.createEl("button", {
+          cls: "astralsync-strip-btn mod-cta",
+          text: "Unlock",
+          attr: { type: "button" },
+        });
+        unlockBtn.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          this.onUnlockVault?.();
+        });
+      } else {
+        const syncBtn = actions.createEl("button", {
+          cls: "astralsync-strip-btn",
+          text: this.getActionLabel(),
+          attr: { type: "button" },
+        });
+        syncBtn.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          this.onPrimaryAction();
+        });
+      }
 
       const openBtn = actions.createEl("button", {
         cls: "astralsync-strip-btn",

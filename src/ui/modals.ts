@@ -736,6 +736,50 @@ export class CommitPickerModal extends Modal {
   }
 }
 
+export class ProgressModal extends Modal {
+  private readonly titleText: string;
+  private fillEl!: HTMLElement;
+  private textEl!: HTMLElement;
+  private allowClose = false;
+
+  constructor(app: App, titleText: string) {
+    super(app);
+    this.titleText = titleText;
+  }
+
+  override onOpen(): void {
+    makeKeyboardSafeModal(this);
+    const { contentEl } = this;
+    contentEl.empty();
+    contentEl.createEl("h2", { text: this.titleText });
+    const wrap = contentEl.createDiv({ cls: "astralsync-progress-wrap" });
+    const bar = wrap.createDiv({ cls: "astralsync-progress-bar" });
+    this.fillEl = bar.createDiv({ cls: "astralsync-progress-fill" });
+    this.fillEl.setCssProps({ width: "0%" });
+    this.textEl = wrap.createDiv({ cls: "astralsync-progress-text", text: "0% - Starting..." });
+  }
+
+  update(percent: number, step: string): void {
+    const clamped = Math.max(0, Math.min(100, Math.round(percent)));
+    if (this.fillEl) this.fillEl.setCssProps({ width: `${clamped}%` });
+    if (this.textEl) this.textEl.setText(`${clamped}% - ${step}`);
+  }
+
+  override close(): void {
+    if (!this.allowClose) return;
+    super.close();
+  }
+
+  finish(): void {
+    this.allowClose = true;
+    super.close();
+  }
+
+  override onClose(): void {
+    this.contentEl.empty();
+  }
+}
+
 export interface SetupWizardDeps {
   http: HttpClient;
   initialProvider: "github" | "gdrive" | "none";
@@ -749,21 +793,24 @@ export interface SetupWizardDeps {
     token: string;
   };
   gdrive: { clientId: string };
-  onFinish: (result: {
-    provider: "github" | "gdrive" | "none";
-    deviceName: string;
-    github: SetupWizardDeps["github"] & {
-      refreshToken?: string;
-      tokenExpiresAt?: number;
-      connectedUser?: string;
-    };
-    gdriveClientId: string;
-    encryptedBackup: boolean;
-    mainPassword: string;
-    useSamePasswordForLocks: boolean;
-    keepLastNCommits: number;
-    remoteExists: boolean;
-  }) => Promise<void>;
+  onFinish: (
+    result: {
+      provider: "github" | "gdrive" | "none";
+      deviceName: string;
+      github: SetupWizardDeps["github"] & {
+        refreshToken?: string;
+        tokenExpiresAt?: number;
+        connectedUser?: string;
+      };
+      gdriveClientId: string;
+      encryptedBackup: boolean;
+      mainPassword: string;
+      useSamePasswordForLocks: boolean;
+      keepLastNCommits: number;
+      remoteExists: boolean;
+    },
+    onProgress: (pct: number, step: string) => void,
+  ) => Promise<void>;
 }
 
 /**
@@ -1174,6 +1221,18 @@ export class SetupWizardModal extends Modal {
     });
     ul.createEl("li", { text: `Commit history limit: ${this.keepLastNCommits}` });
 
+    const progressWrap = contentEl.createDiv({ cls: "astralsync-progress-wrap" });
+    progressWrap.hide();
+    const progressBar = progressWrap.createDiv({ cls: "astralsync-progress-bar" });
+    const progressFill = progressBar.createDiv({ cls: "astralsync-progress-fill" });
+    const progressText = progressWrap.createDiv({ cls: "astralsync-progress-text" });
+    const setProgress = (pct: number, step: string) => {
+      progressWrap.show();
+      const clamped = Math.max(0, Math.min(100, Math.round(pct)));
+      progressFill.setCssProps({ width: `${clamped}%` });
+      progressText.setText(`${clamped}% - ${step}`);
+    };
+
     const nav = contentEl.createDiv({ cls: "astralsync-button-row" });
     const backBtn = nav.createEl("button", { text: "Back" });
     backBtn.addEventListener("click", () => {
@@ -1184,22 +1243,29 @@ export class SetupWizardModal extends Modal {
     finishBtn.addEventListener("click", () => {
       void (async () => {
         finishBtn.disabled = true;
+        backBtn.disabled = true;
+        setProgress(5, "Starting setup...");
         try {
-          await this.deps.onFinish({
-            provider: this.provider,
-            deviceName: this.deviceName,
-            github: this.gh,
-            gdriveClientId: this.gdriveClientId,
-            encryptedBackup: this.encryptedBackup,
-            mainPassword: this.mainPassword,
-            useSamePasswordForLocks: this.useSamePasswordForLocks,
-            keepLastNCommits: this.keepLastNCommits,
-            remoteExists: this.remoteExists,
-          });
+          await this.deps.onFinish(
+            {
+              provider: this.provider,
+              deviceName: this.deviceName,
+              github: this.gh,
+              gdriveClientId: this.gdriveClientId,
+              encryptedBackup: this.encryptedBackup,
+              mainPassword: this.mainPassword,
+              useSamePasswordForLocks: this.useSamePasswordForLocks,
+              keepLastNCommits: this.keepLastNCommits,
+              remoteExists: this.remoteExists,
+            },
+            setProgress,
+          );
           this.mainPassword = "";
           this.close();
         } catch (err) {
           finishBtn.disabled = false;
+          backBtn.disabled = false;
+          progressWrap.hide();
           new Notice(`Setup failed: ${err instanceof Error ? err.message : String(err)}`, 8000);
         }
       })();

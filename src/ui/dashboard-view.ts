@@ -63,10 +63,31 @@ export class AstralDashboardView extends ItemView {
     const unlockedCount = this.plugin.lockManager.getUnlockedScopeIds().length;
     const progress = this.plugin.getSyncProgress();
 
+    const isVaultLocked = this.plugin.isVaultLocked();
+
     // Header
     const header = container.createDiv({ cls: "astralsync-dash-header" });
     header.createEl("h2", { text: "AstralSync" });
-    const refreshBtn = header.createEl("button", { text: "Refresh" });
+    const headerActions = header.createDiv({ cls: "astralsync-dash-header-actions" });
+    if (isVaultLocked) {
+      const unlockVaultBtn = headerActions.createEl("button", {
+        text: "Unlock",
+        cls: "mod-cta",
+      });
+      unlockVaultBtn.addEventListener("click", () => {
+        this.plugin.openMasterPasswordPage({ showModeStep: false });
+      });
+    } else {
+      const lockVaultBtn = headerActions.createEl("button", {
+        text: "Lock",
+        cls: "astralsync-btn-danger-outline",
+      });
+      lockVaultBtn.disabled = isReadOnly;
+      lockVaultBtn.addEventListener("click", () => {
+        void this.plugin.lockVaultFromHome().finally(() => void this.render());
+      });
+    }
+    const refreshBtn = headerActions.createEl("button", { text: "Refresh" });
     refreshBtn.addEventListener("click", () => void this.render());
 
     // Status card (single clean rounded container)
@@ -76,6 +97,12 @@ export class AstralDashboardView extends ItemView {
       cls: `astralsync-badge astralsync-badge-${status}`,
       text: STATUS_LABEL[status],
     });
+    if (isVaultLocked) {
+      badgeRow.createSpan({
+        cls: "astralsync-badge astralsync-badge-error",
+        text: "Vault locked",
+      });
+    }
     badgeRow.createSpan({
       cls: "astralsync-badge",
       text:
@@ -261,9 +288,9 @@ export class AstralDashboardView extends ItemView {
         b
           .setButtonText("Lock vault")
           .setDestructive()
-          .setDisabled(isReadOnly)
+          .setDisabled(isReadOnly || isVaultLocked)
           .onClick(() => {
-            void this.plugin.lockTarget("vault", "").finally(() => void this.render());
+            void this.plugin.lockVaultFromHome().finally(() => void this.render());
           }),
       );
 

@@ -124,7 +124,8 @@ test("two-device encrypted sync: double encryption, zero plaintext leak, same-de
   await devA.engine.initializeOrUnlockSyncKey("shared-sync-pw");
   const pushA = await devA.engine.pushLocal({ manual: true });
   assert.equal(pushA.pushed, true);
-  assert.equal(pushA.uploadedBlobCount, 2);
+  // Both files are <= 10 KiB so they pack together into 1 encrypted block!
+  assert.equal(pushA.uploadedBlobCount, 1);
   assert.equal(pushA.secondaryBackedUp, true);
 
   // Audit EVERY remote path & blob for plaintext leakage!

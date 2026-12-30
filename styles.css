@@ -156,6 +156,13 @@
   font-size: 1.45em;
 }
 
+.astralsync-dash-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
 .astralsync-group {
   background: transparent;
   border: none;
@@ -434,9 +441,24 @@ body > div.astralsync-boot-gate {
   gap: 10px;
 }
 
+.astralsync-boot-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+}
+
 .astralsync-boot-card h2 {
   margin: 0;
   font-size: 1.3em;
+}
+
+.astralsync-boot-close-btn {
+  flex-shrink: 0;
+  min-height: 30px;
+  padding: 4px 12px;
+  border-radius: 999px;
+  font-size: 0.85em;
 }
 
 .astralsync-boot-card button {
