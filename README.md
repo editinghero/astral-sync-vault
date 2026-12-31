@@ -84,7 +84,7 @@ node scripts/offline-decrypt.mjs backup.asexport --extract-export ./recovered-va
 
 - Forgotten passwords cannot be recovered.
 - Do not rely on AstralSync for very large projects on mobile (Android/iOS). Default `15 MiB` per-file limit applies because Obsidian buffers whole files in memory.
-- Local file and folder names remain plaintext on disk so Obsidian links keep working (remote filenames are random IDs when encrypted backup is enabled).
+- Local file and folder names remain plaintext on disk(**when forgot to lock the vault before closing it** but **the "locked file/folder" are always encrypted, unlocking only in temp storage then locked even the app crashes then also**) so Obsidian links keep working (remote filenames are *always* encrypted with random IDs **when encrypted backup is enabled**).
 - Encrypted images and PDFs do not render inline in Obsidian until unlocked, removed, or offline-decrypted.
 - Obsidian settings/themes/plugins are never encrypted locally on disk (and other plugins' `data.json` files are included when config backup is enabled).
 - The optional launch screen lock does not encrypt files on disk; only tapping **Lock** encrypts local files.
