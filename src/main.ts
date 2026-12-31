@@ -6,6 +6,7 @@ import {
   TFolder,
   WorkspaceLeaf,
   requestUrl,
+  Scope,
   type OpenViewState,
 } from "obsidian";
 import {
@@ -136,6 +137,7 @@ function createDefaultState(deviceId: string): PersistedPluginState {
       bootFailedAttempts: 0,
       bootLockoutUntil: 0,
       promptStartupMode: true,
+      openHomeOnStartup: false,
       idleLockMinutes: 0,
       maxEncryptFileMiB: DEFAULT_MAX_ENCRYPT_MIB,
       syncVaultConfig: true,
@@ -388,6 +390,10 @@ export default class AstralSyncPlugin extends Plugin {
 
     // All locking, encryption, and decryption are strictly manual (no background auto-lock timers).
     this.app.workspace.onLayoutReady(() => {
+      // Obsidian restores a Home tab left open last session; drop it unless auto-open is on.
+      if (this.state.settings.setupCompleted && !this.state.settings.openHomeOnStartup) {
+        this.app.workspace.detachLeavesOfType(ASTRAL_DASHBOARD_VIEW_TYPE);
+      }
       this.explorerMask.attach();
       void this.storage
         .purgePlaintextBackups()
@@ -410,7 +416,11 @@ export default class AstralSyncPlugin extends Plugin {
     );
   }
 
-  openMasterPasswordPage(opts?: { showModeStep?: boolean; requirePassword?: boolean }): void {
+  openMasterPasswordPage(opts?: {
+    showModeStep?: boolean;
+    requirePassword?: boolean;
+    atStartup?: boolean;
+  }): void {
     const hasVerifier =
       Boolean(this.state.settings.bootGateHeader) ||
       Object.values(this.lockManager.getScopes()).some((s) => s.scopeType === "vault");
@@ -435,15 +445,14 @@ export default class AstralSyncPlugin extends Plugin {
         if (password) {
           this.sessionMainPassword = password;
         }
-        this.applyStartupMode(mode);
+        this.applyStartupMode(mode, opts?.atStartup);
       },
-      onClose: () => {
-        this.bootGate = null;
-        this.refreshDashboards();
-        this.explorerMask?.update();
-        if (this.isVaultLocked()) {
-          new Notice("Vault is still locked. Tap Unlock on Home to open the master password page.");
-        }
+      isDataEncrypted: () => this.isVaultLocked(),
+      blockHotkeys: () => {
+        // An empty scope with no parent stops app hotkeys (command palette, quick switcher, ...).
+        const scope = new Scope();
+        this.app.keymap.pushScope(scope);
+        return () => this.app.keymap.popScope(scope);
       },
     });
     this.bootGate.show({ requirePassword, showModeStep });
@@ -461,10 +470,10 @@ export default class AstralSyncPlugin extends Plugin {
       (Boolean(this.state.settings.requireMasterPasswordOnOpen) && hasVerifier);
     const showModeStep = this.state.settings.promptStartupMode;
     if (!requirePassword && !showModeStep) {
-      this.applyStartupMode("edit");
+      this.applyStartupMode("edit", true);
       return;
     }
-    this.openMasterPasswordPage({ requirePassword, showModeStep });
+    this.openMasterPasswordPage({ requirePassword, showModeStep, atStartup: true });
   }
 
   override onunload(): void {
@@ -960,10 +969,12 @@ export default class AstralSyncPlugin extends Plugin {
     }
   }
 
-  private applyStartupMode(mode: StartupMode): void {
+  private applyStartupMode(mode: StartupMode, atStartup = false): void {
     this.syncEngine.setStartupMode(mode);
     void this.enforceReadOnlyViews();
-    void this.openDashboard();
+    if (!atStartup || this.state.settings.openHomeOnStartup) {
+      void this.openDashboard();
+    }
     if (mode === "read-only") {
       this.stopAutoDriveTimer();
       new Notice("Read-only mode active.");

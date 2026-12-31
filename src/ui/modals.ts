@@ -1782,11 +1782,13 @@ export class GuideModal extends Modal {
     for (const t of [
       "Best for journaling, small private notes, and multiple smaller vaults. For large projects, use Windows/PC only because phones take longer to encrypt and decrypt.",
       "Keeping the vault unlocked locally is fast. Only tapping Lock encrypts notes and attachments on disk (never Obsidian settings, themes, or plugins).",
-      "The master password page appears on launch only when the vault is locked, or if you enable the optional screen-lock toggle in Settings.",
+      "The master password page appears on launch only when the vault is locked, or if you enable the optional screen-lock toggle in Settings. It cannot be closed: enter the master password to continue.",
+      "AstralSync Home does not open on launch unless you enable Open Home on startup in Settings.",
       "Remote sync backs up notes, attachments, settings, themes, snippets, and other plugins (excluding AstralSync data/tokens, workspace files, caches, and vault paths). First-time Setup can restore the full vault or only themes, plugins, and settings.",
       "Initial uploads group files up to 7 MiB into 7-8 MiB encrypted blocks and split larger files into segments. Later Push runs upload only new or changed files.",
       "Default file size limit is 15 MiB for mobile (Android/iOS) and low-RAM safety (overridable 1-200 MiB in Settings on Desktop). Oversized files are skipped with a warning and never uploaded unencrypted.",
-      "Forgotten passwords cannot be recovered. Export .asexport backups regularly and use scripts/offline-decrypt.mjs (including --extract-pack) for offline recovery.",
+      "Encrypted files cannot be decrypted without their password. There is no reset or recovery key, so store your password safely.",
+      "Export .asexport backups regularly and use scripts/offline-decrypt.mjs (including --extract-pack) for offline recovery. Both still need your password.",
       "Do not run another sync service (iCloud, Dropbox, Syncthing, Obsidian Sync, Git) on the same vault.",
     ]) {
       tips.createEl("li", { text: t });

@@ -36,7 +36,7 @@ It suits journals and small or medium vaults (around 200-300 MB). Each file can 
 ## How It Works
 
 - **Unlocked locally = fast:** Normal editing runs with zero encryption overhead. The master password page does **not** appear on launch unless the vault is locked (or you turn on the optional **screen lock** toggle in Settings).
-- **Manual Lock / Unlock:** Tap **Lock** on **AstralSync Home** to encrypt notes and attachments on disk with a live progress bar (Obsidian settings, themes, and plugins in `.obsidian/` are **never** encrypted locally so Obsidian keeps working — they are backed up encrypted on **Push**). There are no background or idle auto-lock timers. When locked, the closeable master password page appears on launch (3 tries, then a 1-minute lockout) and decrypts files back with a live progress bar.
+- **Manual Lock / Unlock:** Tap **Lock** on **AstralSync Home** to encrypt notes and attachments on disk with a live progress bar (Obsidian settings, themes, and plugins in `.obsidian/` are **never** encrypted locally so Obsidian keeps working — they are backed up encrypted on **Push**). There are no background or idle auto-lock timers. When locked, the master password page (which cannot be closed) appears on launch (3 tries, then a 1-minute lockout) and decrypts files back with a live progress bar.
 - **Two-layer encryption (locked + encrypted backup):** When a note, folder, or vault is **locked** locally (`lock-payload`) and uploaded with **encrypted backup** enabled (`sync-blob`), the remote copy is wrapped in **two independent Argon2id + XChaCha20-Poly1305-IETF layers** with remote filenames hidden inside the encrypted manifest. Use a **separate custom password** on locked items for strongest protection — even someone with your master sync password cannot read them. (If both layers share the same password, guessing that one password unlocks both.)
 - **Full vault backup:** **Push** encrypts vault files plus safe Obsidian config (`app.json`, appearance, themes, snippets, and other plugins) into `7-8 MiB` `ASPK` + `ASENC` blocks (files `> 7 MiB` split into segments). AstralSync's own folder (`plugins/astralsync/`), workspace layouts, caches, and vault paths are always excluded. Later **Push** runs upload only new or changed files.
 - **First-time restore:** When Setup connects to a repo with an existing vault, it verifies your master password and lets you **restore the full vault** or **only themes, plugins, and settings** (without copying vault paths or workspace files). Setup never uploads files automatically.
@@ -79,6 +79,16 @@ node scripts/offline-decrypt.mjs obj/<id>.asb --extract-pack ./recovered-files -
 # Export archive (.asexport)
 node scripts/offline-decrypt.mjs backup.asexport --extract-export ./recovered-vault
 ```
+
+## Forgot your password?
+
+**Encrypted files cannot be decrypted without their password.** There is no reset, backdoor or recovery key, and nobody (including the developer) can recover them. This also applies to encrypted backups on GitHub or Google Drive, `.asexport` archives and the offline decrypt script.
+
+- Store your password in a password manager or another safe place.
+- Items locked with their own separate password need that password, not the master password.
+- Files that were never locked stay readable in a file manager.
+
+The master password page cannot be closed. To open Obsidian again without the password, close the app and rename `main.js` inside `.obsidian/plugins/astralsync/` (your file manager must show hidden folders). This does **not** decrypt anything. Keep `data.json` and your encrypted files in case you remember the password later.
 
 ## Limitations
 

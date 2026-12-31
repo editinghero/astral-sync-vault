@@ -36,6 +36,8 @@ export class AstralSyncSettingTab extends PluginSettingTab {
         return s.device.deviceName;
       case "promptStartupMode":
         return s.promptStartupMode;
+      case "openHomeOnStartup":
+        return Boolean(s.openHomeOnStartup);
       case "idleLockMinutes":
         return s.idleLockMinutes;
       case "maxEncryptFileMiB":
@@ -74,6 +76,10 @@ export class AstralSyncSettingTab extends PluginSettingTab {
     switch (key) {
       case "deviceName":
         s.device.deviceName = String(value ?? "").trim() || "Device";
+        await this.plugin.savePluginState();
+        break;
+      case "openHomeOnStartup":
+        s.openHomeOnStartup = Boolean(value);
         await this.plugin.savePluginState();
         break;
       case "promptStartupMode":
@@ -223,6 +229,15 @@ export class AstralSyncSettingTab extends PluginSettingTab {
             type: "text",
             key: "deviceName",
             defaultValue: "Device",
+          },
+        },
+        {
+          name: "Open Home on startup",
+          desc: "Open AstralSync Home automatically when Obsidian launches. Off by default.",
+          control: {
+            type: "toggle",
+            key: "openHomeOnStartup",
+            defaultValue: false,
           },
         },
         {

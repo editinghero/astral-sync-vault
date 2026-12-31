@@ -242,6 +242,7 @@ export interface AstralSyncSettings {
   bootFailedAttempts: number;
   bootLockoutUntil: number;
   promptStartupMode: boolean;
+  openHomeOnStartup?: boolean; // default false: do not open AstralSync Home automatically on launch
   idleLockMinutes: number;
   maxEncryptFileMiB?: number; // default 15 MiB for mobile (Android/iOS) & low-RAM safety
   syncVaultConfig?: boolean; // default true: include Obsidian settings, themes, snippets, and other plugins in sync
