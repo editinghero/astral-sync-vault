@@ -44,8 +44,6 @@ export class AstralSyncSettingTab extends PluginSettingTab {
         return Math.max(1, Math.floor(s.maxEncryptFileMiB ?? 15));
       case "syncVaultConfig":
         return s.syncVaultConfig !== false;
-      case "requireMasterPasswordOnOpen":
-        return Boolean(s.requireMasterPasswordOnOpen);
       case "useSamePasswordForLocks":
         return s.useSamePasswordForLocks;
       case "primaryProvider":
@@ -98,8 +96,6 @@ export class AstralSyncSettingTab extends PluginSettingTab {
         s.syncVaultConfig = Boolean(value);
         await this.plugin.savePluginState();
         break;
-      case "requireMasterPasswordOnOpen":
-        s.requireMasterPasswordOnOpen = Boolean(value);
         await this.plugin.savePluginState();
         break;
       case "useSamePasswordForLocks":
@@ -253,7 +249,7 @@ export class AstralSyncSettingTab extends PluginSettingTab {
           name: "Backup encryption",
           desc:
             s.encryptedBackup === false
-              ? "Not encrypted (no launch password). You can still mark specific notes/folders as LOCKED."
+              ? "Not encrypted. You can still lock specific notes/folders. Once a master password is set, it is asked at every launch."
               : "Encrypted (recommended for general notes/journals up to 15 MiB per file; large files/databases cannot be encrypted safely on mobile).",
           render: (setting) => {
             setting.addButton((b) =>
@@ -261,15 +257,6 @@ export class AstralSyncSettingTab extends PluginSettingTab {
                 this.plugin.openSetupWizard();
               }),
             );
-          },
-        },
-        {
-          name: "Require master password on launch (screen lock)",
-          desc: "Off by default when unlocked. Enable for a launch screen lock even when files are not encrypted on disk. Only tapping Lock encrypts files locally.",
-          control: {
-            type: "toggle",
-            key: "requireMasterPasswordOnOpen",
-            defaultValue: false,
           },
         },
         {

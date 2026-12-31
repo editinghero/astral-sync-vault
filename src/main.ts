@@ -141,7 +141,6 @@ function createDefaultState(deviceId: string): PersistedPluginState {
       idleLockMinutes: 0,
       maxEncryptFileMiB: DEFAULT_MAX_ENCRYPT_MIB,
       syncVaultConfig: true,
-      requireMasterPasswordOnOpen: false,
       vaultLocked: false,
       primaryProvider: "github",
       secondaryProvider: "none",
@@ -463,11 +462,8 @@ export default class AstralSyncPlugin extends Plugin {
     const hasVerifier =
       Boolean(this.state.settings.bootGateHeader) ||
       Object.values(this.lockManager.getScopes()).some((s) => s.scopeType === "vault");
-    // Only show the master password page when the vault is locked OR when the user
-    // explicitly enabled the optional screen-lock setting.
-    const requirePassword =
-      vaultLocked ||
-      (Boolean(this.state.settings.requireMasterPasswordOnOpen) && hasVerifier);
+    // Same full-screen master password page whether files are encrypted on disk or not.
+    const requirePassword = vaultLocked || hasVerifier;
     const showModeStep = this.state.settings.promptStartupMode;
     if (!requirePassword && !showModeStep) {
       this.applyStartupMode("edit", true);

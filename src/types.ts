@@ -246,7 +246,6 @@ export interface AstralSyncSettings {
   idleLockMinutes: number;
   maxEncryptFileMiB?: number; // default 15 MiB for mobile (Android/iOS) & low-RAM safety
   syncVaultConfig?: boolean; // default true: include Obsidian settings, themes, snippets, and other plugins in sync
-  requireMasterPasswordOnOpen?: boolean; // default false: optional screen lock even when files are unlocked on disk
   vaultLocked?: boolean;
   primaryProvider: "github" | "gdrive" | "none";
   secondaryProvider: "github" | "gdrive" | "none";
