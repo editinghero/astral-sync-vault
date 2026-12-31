@@ -43,7 +43,7 @@ import { ObsidianVaultStorage } from "./storage/obsidian-storage";
 import { createObsidianHttpClient } from "./sync/http";
 import { shouldIgnoreVaultPath, SyncEngine } from "./sync/engine";
 import { GitHubSyncProvider } from "./sync/providers/github";
-import { GoogleDriveSyncProvider } from "./sync/providers/gdrive";
+import { GoogleDriveSyncProvider, driveFolderName } from "./sync/providers/gdrive";
 import type { SyncProvider } from "./sync/providers/types";
 import { BootGateOverlay, type BootGateUnlockResult } from "./ui/boot-gate";
 import { ObsidianEditorBridge } from "./ui/editor-bridge";
@@ -708,6 +708,7 @@ export default class AstralSyncPlugin extends Plugin {
         refreshToken: this.state.settings.gdrive.refreshToken,
         tokenExpiresAt: this.state.settings.gdrive.tokenExpiresAt,
         rootFolderId: this.state.settings.gdrive.rootFolderId,
+        folderName: this.state.settings.gdrive.folderName,
         startPageToken: this.state.settings.gdrive.startPageToken,
         pollIntervalSeconds: this.state.settings.gdrive.pollIntervalSeconds,
       },
@@ -719,8 +720,16 @@ export default class AstralSyncPlugin extends Plugin {
         if (s.secondaryProvider === s.primaryProvider) {
           s.secondaryProvider = "none";
         }
-        if (primaryChanged) {
+        // A different Drive folder is a different remote: forget the old sync history
+        // and key so missing files are never mistaken for remote deletions.
+        const folderChanged =
+          res.provider === "gdrive" &&
+          driveFolderName(s.gdrive.folderName) !== driveFolderName(res.gdrive.folderName);
+        if (primaryChanged || folderChanged) {
           this.syncEngine.resetSyncBaseline();
+        }
+        if (folderChanged) {
+          this.syncEngine.clearSyncKey();
         }
         s.useSamePasswordForLocks = res.useSamePasswordForLocks;
         s.vaultLocked = false;
@@ -746,6 +755,7 @@ export default class AstralSyncPlugin extends Plugin {
             refreshToken: res.gdrive.refreshToken,
             tokenExpiresAt: res.gdrive.tokenExpiresAt,
             rootFolderId: res.gdrive.rootFolderId,
+            folderName: res.gdrive.folderName,
             startPageToken: res.gdrive.startPageToken,
           };
         }
@@ -857,10 +867,24 @@ export default class AstralSyncPlugin extends Plugin {
         refreshToken: s.gdrive.refreshToken,
         tokenExpiresAt: s.gdrive.tokenExpiresAt,
         rootFolderId: s.gdrive.rootFolderId,
+        folderName: s.gdrive.folderName,
         startPageToken: s.gdrive.startPageToken,
         pollIntervalSeconds: s.gdrive.pollIntervalSeconds,
       },
       onSave: async (res) => {
+        if (res.provider === "gdrive" && res.gdrive) {
+          const next = res.gdrive;
+          const header = await new GoogleDriveSyncProvider(
+            () => next,
+            async () => undefined,
+            this.httpClient,
+          ).readVaultHeader();
+          if (header && header.scopeId !== this.syncEngine.getSyncVaultHeader()?.scopeId) {
+            throw new Error(
+              `Folder "${driveFolderName(next.folderName)}" holds a different or still locked vault. Unlock this vault, or choose another folder name.`,
+            );
+          }
+        }
         if (res.provider === "github" && res.github) {
           s.github = {
             ...s.github,
@@ -883,6 +907,7 @@ export default class AstralSyncPlugin extends Plugin {
             refreshToken: res.gdrive.refreshToken,
             tokenExpiresAt: res.gdrive.tokenExpiresAt,
             rootFolderId: res.gdrive.rootFolderId,
+            folderName: res.gdrive.folderName,
             startPageToken: res.gdrive.startPageToken,
           };
         }

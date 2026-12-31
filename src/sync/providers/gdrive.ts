@@ -144,6 +144,12 @@ export async function exchangeGoogleOAuthCode(
   };
 }
 
+export const DEFAULT_GDRIVE_FOLDER_NAME = "AstralSyncVault";
+
+export function driveFolderName(name: string | undefined): string {
+  return name?.trim() || DEFAULT_GDRIVE_FOLDER_NAME;
+}
+
 export class GoogleDriveSyncProvider implements SyncProvider {
   readonly id = "gdrive" as const;
   readonly displayName = "Google Drive (drive.file)";
@@ -299,7 +305,7 @@ export class GoogleDriveSyncProvider implements SyncProvider {
       this.fileIdCache.clear();
     }
 
-    const existing = await this.findByName("AstralSyncVault", "root", true);
+    const existing = await this.findByName(driveFolderName(s.folderName), "root", true);
     if (existing) {
       s.rootFolderId = existing.id;
       await this.saveSettings();
@@ -308,7 +314,7 @@ export class GoogleDriveSyncProvider implements SyncProvider {
     const createResp = await this.request(`${DRIVE_API}/files`, "POST", {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
-        name: "AstralSyncVault",
+        name: driveFolderName(s.folderName),
         mimeType: "application/vnd.google-apps.folder",
       }),
     });

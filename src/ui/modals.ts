@@ -15,7 +15,7 @@ import {
   startGitHubDeviceFlow,
 } from "../sync/providers/github";
 import {
-  GoogleDriveSyncProvider,
+  GoogleDriveSyncProvider, driveFolderName,
   buildGoogleOAuthUrl,
   exchangeGoogleOAuthCode,
   extractGoogleAuthCode,
@@ -917,6 +917,7 @@ export interface SetupWizardDeps {
     refreshToken: string;
     tokenExpiresAt: number;
     rootFolderId: string;
+    folderName?: string;
     startPageToken: string;
     pollIntervalSeconds: number;
   };
@@ -939,6 +940,33 @@ export interface SetupWizardDeps {
     },
     onProgress: (pct: number, step: string) => void,
   ) => Promise<void>;
+}
+
+/** Shows the Drive folder name, read-only until the user taps Edit. */
+function renderDriveFolderField(box: HTMLElement, gd: SetupWizardDeps["gdrive"]): void {
+  const original = { name: driveFolderName(gd.folderName), id: gd.rootFolderId, token: gd.startPageToken };
+  box.createEl("label", { text: "Drive folder (use a different one for each vault)" });
+  const row = box.createDiv({ cls: "astralsync-inline-controls" });
+  const input = row.createEl("input", {
+    type: "text",
+    value: original.name,
+    cls: "astralsync-input-grow",
+    attr: { maxlength: "100" },
+  });
+  input.readOnly = true;
+  attachFocusScroll(input);
+  const editBtn = row.createEl("button", { text: "Edit" });
+  editBtn.addEventListener("click", () => {
+    input.readOnly = false;
+    input.focus();
+    input.select();
+  });
+  input.addEventListener("input", () => {
+    gd.folderName = input.value.trim();
+    const same = driveFolderName(gd.folderName) === original.name;
+    gd.rootFolderId = same ? original.id : "";
+    gd.startPageToken = same ? original.token : "";
+  });
 }
 
 /**
@@ -1198,10 +1226,11 @@ export class SetupWizardModal extends Modal {
         secIn.addEventListener("input", () => (this.gd.clientSecret = secIn.value.trim()));
 
         const isConnected = Boolean(this.gd.accessToken.trim() || this.gd.refreshToken.trim());
+        if (isConnected) renderDriveFolderField(box, this.gd);
         if (isConnected) {
           box.createDiv({
             cls: "astralsync-helper-text",
-            text: "Signed in to Google Drive (uses AstralSyncVault folder). Tap Next to check for an existing vault.",
+            text: "Signed in to Google Drive. Tap Next to check for an existing vault.",
           });
           const discBtn = box.createEl("button", { text: "Disconnect Google Drive" });
           discBtn.addEventListener("click", () => {
@@ -1442,7 +1471,7 @@ export class SetupWizardModal extends Modal {
       if (this.remoteExists) {
         const remoteLabel =
           this.provider === "gdrive"
-            ? "Google Drive (AstralSyncVault)"
+            ? `Google Drive (${driveFolderName(this.gd.folderName)})`
             : `${this.gh.owner}/${this.gh.repo}`;
         const detectedBox = contentEl.createDiv({ cls: "astralsync-warning-banner" });
         detectedBox.setText(
@@ -2022,10 +2051,11 @@ export class SecondaryBackupSetupModal extends Modal {
       secIn.addEventListener("input", () => (this.gd.clientSecret = secIn.value.trim()));
 
       const isConnected = Boolean(this.gd.accessToken.trim() || this.gd.refreshToken.trim());
+      if (isConnected) renderDriveFolderField(box, this.gd);
       if (isConnected) {
         box.createDiv({
           cls: "astralsync-helper-text",
-          text: "Signed in to Google Drive (uses AstralSyncVault folder). Tap Save & verify to finish.",
+          text: "Signed in to Google Drive. Tap Save & verify to finish.",
         });
         const discBtn = box.createEl("button", { text: "Disconnect Google Drive" });
         discBtn.addEventListener("click", () => {

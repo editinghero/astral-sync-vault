@@ -221,6 +221,8 @@ export interface GoogleDriveSettings {
   refreshToken: string;
   tokenExpiresAt: number;
   rootFolderId: string;
+  /** Drive folder for this vault. Empty/absent means the default folder. */
+  folderName?: string;
   startPageToken: string;
   pollIntervalSeconds: number;
 }

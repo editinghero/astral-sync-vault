@@ -8,7 +8,7 @@ import {
 import type AstralSyncPlugin from "../main";
 import { benchmarkArgon2id } from "../crypto/envelope";
 import {
-  GoogleDriveSyncProvider,
+  GoogleDriveSyncProvider, driveFolderName,
   buildGoogleOAuthUrl,
   exchangeGoogleOAuthCode,
   extractGoogleAuthCode,
@@ -566,7 +566,7 @@ export class AstralSyncSettingTab extends PluginSettingTab {
     if (s.primaryProvider === "gdrive" || s.secondaryProvider === "gdrive") {
       const gdDesc =
         s.gdrive.refreshToken || s.gdrive.accessToken
-          ? "Connected (uses AstralSyncVault folder)."
+          ? `Connected (folder: ${driveFolderName(s.gdrive.folderName)}). Change it via Setup wizard or secondary backup setup.`
           : "Not connected.";
 
       const gdItems: SettingGroupItem[] = [
