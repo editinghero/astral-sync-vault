@@ -1,6 +1,7 @@
 import { TFile, type App } from "obsidian";
 import { getParentFolder, normalizeVaultPath, toExactArrayBuffer } from "../crypto/encoding";
 import type { VaultStorage } from "../sync/engine";
+import { detectLockStateFromBytes } from "../lock/lock-manager";
 
 export class ObsidianVaultStorage implements VaultStorage {
   private readonly app: App;
@@ -119,6 +120,41 @@ export class ObsidianVaultStorage implements VaultStorage {
     await this.ensureParentDirs(backupPath);
     await this.app.vault.adapter.writeBinary(backupPath, toExactArrayBuffer(raw));
     return backupPath;
+  }
+
+  /**
+   * Deletes unencrypted backup copies of files that are now locked on disk.
+   * Pass a path to limit the purge to that file. A backup whose live file is
+   * missing or unlocked is kept, since it may be the only good copy.
+   */
+  async purgePlaintextBackups(onlyPath?: string): Promise<number> {
+    const root = `${this.pluginDataDir}/backups`;
+    const files: string[] = [];
+    await this.listDirRecursive(root, files);
+    const only = onlyPath ? normalizeVaultPath(onlyPath) : null;
+    let removed = 0;
+    for (const backup of files) {
+      // backups/<stamp-tag>/<logical path>
+      const rel = backup.slice(backup.indexOf("/backups/") + "/backups/".length);
+      const logical = rel.slice(rel.indexOf("/") + 1);
+      if (only && logical !== only) continue;
+      if (!(await this.exists(logical))) continue;
+      const live = detectLockStateFromBytes(logical, await this.readBytes(logical));
+      if (live.lockState !== "locked") continue;
+      const copy = detectLockStateFromBytes(logical, await this.readBytes(backup));
+      if (copy.lockState === "locked") continue;
+      await this.deleteFile(backup);
+      removed++;
+      // Tidy up the now-empty timestamp folders.
+      let dir = getParentFolder(backup);
+      while (dir.length > root.length) {
+        const left = await this.app.vault.adapter.list(dir);
+        if (left.files.length + left.folders.length > 0) break;
+        await this.app.vault.adapter.rmdir(dir, false);
+        dir = getParentFolder(dir);
+      }
+    }
+    return removed;
   }
 
   async saveEncryptedBaseSnapshot(

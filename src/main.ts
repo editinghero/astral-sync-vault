@@ -389,6 +389,12 @@ export default class AstralSyncPlugin extends Plugin {
     // All locking, encryption, and decryption are strictly manual (no background auto-lock timers).
     this.app.workspace.onLayoutReady(() => {
       this.explorerMask.attach();
+      void this.storage
+        .purgePlaintextBackups()
+        .then((n) => {
+          if (n > 0) new Notice(`Removed ${n} unencrypted backup copy(ies) of locked files.`, 8000);
+        })
+        .catch(() => new Notice("Could not clean old backups. Check the plugin backups folder.", 8000));
       if (!this.state.settings.setupCompleted) {
         this.openSetupWizard();
       } else {
@@ -1984,6 +1990,11 @@ export default class AstralSyncPlugin extends Plugin {
           await this.storage.writeBytes(filePath, encrypted);
           this.syncEngine.invalidateScanCache(filePath);
           encryptedCount++;
+          try {
+            await this.storage.purgePlaintextBackups(filePath);
+          } catch {
+            // Retried on next startup
+          }
         } catch (err) {
           failedFiles.push(
             `${filePath} (${err instanceof Error ? err.message : String(err)})`,
@@ -2242,7 +2253,6 @@ export default class AstralSyncPlugin extends Plugin {
           continue;
         }
         try {
-          await this.storage.backupFile(filePath, "pre-lock", raw);
           const encrypted = await this.lockManager.encryptFileBytesForScope(
             filePath,
             raw,
@@ -2257,9 +2267,17 @@ export default class AstralSyncPlugin extends Plugin {
           } finally {
             zeroBytes(check.plaintext);
           }
+          // Crash-safety copy holds CIPHERTEXT only, and is removed once the write succeeds.
+          const safetyPath = await this.storage.backupFile(filePath, "lock-safety", encrypted);
           await this.storage.writeBytes(filePath, encrypted);
+          await this.storage.deleteFile(safetyPath);
           this.syncEngine.invalidateScanCache(filePath);
           encryptedCount++;
+          try {
+            await this.storage.purgePlaintextBackups(filePath);
+          } catch {
+            new Notice(`Locked, but an old unencrypted backup of "${filePath}" may remain.`, 8000);
+          }
         } catch (err) {
           failedFiles.push(
             `${filePath} (${err instanceof Error ? err.message : String(err)})`,
