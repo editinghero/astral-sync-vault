@@ -938,7 +938,7 @@ export class SyncEngine {
    * applies ONLY non-conflicting, non-destructive remote additions/edits,
    * backs up before applying, records them, and queues conflicts for review.
    */
-  async runAutoDrivePullStep(): Promise<{
+  async runAutoDrivePullStep(opts?: { shouldAbort?: () => boolean }): Promise<{
     autoApplied: string[];
     queuedConflicts: DiffRow[];
   }> {
@@ -988,6 +988,8 @@ export class SyncEngine {
 
     try {
       for (const row of check.diffRows) {
+        // Stop writing remote files once the vault is locked; retried next cycle.
+        if (opts?.shouldAbort?.()) break;
         // Local-only files (not present on remote yet) are unpushed additions, NEVER conflicts!
         if (!row.remoteEntry || row.remoteStatus === "absent") {
           continue;
@@ -1282,6 +1284,8 @@ export class SyncEngine {
     skipBackupToSecondary?: boolean;
     /** Set true ONLY after user reviewed remote differences in the diff table. */
     afterDiffReview?: boolean;
+    /** Checked right before upload; return true to cancel (e.g. the vault got locked). */
+    shouldAbort?: () => boolean;
     onProgress?: (pct: number, step: string) => void;
     /** Optional separate progress callback that starts fresh at 0% for secondary backup. */
     onSecondaryProgress?: (pct: number, step: string) => void;
@@ -1582,6 +1586,17 @@ export class SyncEngine {
       const manifestBytes = await this.encryptManifestBytes(manifest);
 
       onProgress?.(82, `Uploading ${blobCount} encrypted block(s)...`);
+      if (opts?.shouldAbort?.()) {
+        this.setStatus("local-only");
+        return {
+          pushed: false,
+          revisionId: null,
+          uploadedBlobCount: 0,
+          secondaryBackedUp: false,
+          skippedLargeFiles: [],
+          reason: "Vault was locked; upload cancelled.",
+        };
+      }
       const commit = await provider.commitRevision({
         expectedHeadRefSha: head.headRefSha,
         revisionId,

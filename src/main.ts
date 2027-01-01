@@ -207,6 +207,8 @@ export default class AstralSyncPlugin extends Plugin {
   private driveLocalDirty = false;
   private drivePollInFlight = false;
   private vaultLockInProgress = false;
+  /** Bumped on every lock so a sync cycle started before it can tell it is stale. */
+  private lockEpoch = 0;
   private activeActions = new Set<string>();
   private lastActiveFilePath = "";
   private sessionMainPassword = ""; // memory-only, cleared on lockAll/unload/idle
@@ -415,6 +417,19 @@ export default class AstralSyncPlugin extends Plugin {
     );
   }
 
+  /**
+   * True while nothing may be auto-synced: vault locked, being locked, or being
+   * unlocked (the password page stays up until unlocking has fully finished).
+   */
+  private isAutoSyncBlocked(): boolean {
+    return (
+      Boolean(this.bootGate?.isLocked()) ||
+      this.vaultLockInProgress ||
+      this.unlockPromptInFlight ||
+      this.isVaultLocked()
+    );
+  }
+
   openMasterPasswordPage(opts?: {
     showModeStep?: boolean;
     requirePassword?: boolean;
@@ -426,6 +441,7 @@ export default class AstralSyncPlugin extends Plugin {
     const requirePassword = opts?.requirePassword ?? (hasVerifier || this.isVaultLocked());
     const showModeStep = opts?.showModeStep ?? false;
 
+    this.lockEpoch++;
     this.bootGate?.destroy();
     this.bootGate = new BootGateOverlay({
       getHeader: () => this.state.settings.bootGateHeader,
@@ -1052,6 +1068,7 @@ export default class AstralSyncPlugin extends Plugin {
   } | null {
     if (
       this.driveTimerId === null ||
+      this.isAutoSyncBlocked() ||
       this.state.settings.primaryProvider !== "gdrive" ||
       this.syncEngine.getStartupMode() !== "edit" ||
       this.state.settings.paused
@@ -1077,6 +1094,7 @@ export default class AstralSyncPlugin extends Plugin {
   private async runAutoDriveCycle(intervalMs: number): Promise<void> {
     const needsKey = this.state.settings.encryptedBackup !== false;
     if (
+      this.isAutoSyncBlocked() ||
       (needsKey && !this.syncEngine.hasSyncKey()) ||
       this.state.settings.paused ||
       this.syncEngine.getStartupMode() !== "edit" ||
@@ -1089,13 +1107,16 @@ export default class AstralSyncPlugin extends Plugin {
     }
     this.drivePollInFlight = true;
     this.activeActions.add("remote-sync");
+    const epoch = this.lockEpoch;
+    const shouldAbort = () => epoch !== this.lockEpoch || this.isAutoSyncBlocked();
     try {
-      const pullRes = await this.syncEngine.runAutoDrivePullStep();
+      const pullRes = await this.syncEngine.runAutoDrivePullStep({ shouldAbort });
       const shouldPush =
         pullRes.queuedConflicts.length === 0 &&
         (this.driveLocalDirty || this.state.pending.pendingLocalChanges.length > 0);
       if (
         shouldPush &&
+        !shouldAbort() &&
         !this.state.settings.paused &&
         this.syncEngine.getStartupMode() === "edit" &&
         this.state.settings.primaryProvider === "gdrive"
@@ -1103,6 +1124,7 @@ export default class AstralSyncPlugin extends Plugin {
         this.setProgress(true, 5, "Auto-syncing changed files to Google Drive...");
         const pushRes = await this.syncEngine.pushLocal({
           manual: false,
+          shouldAbort,
           // Secondary backup is strictly manual (initiated via "Sync now" / "Push").
           skipBackupToSecondary: true,
           onProgress: (pct, step) => this.setProgress(true, pct, step),
@@ -1903,6 +1925,7 @@ export default class AstralSyncPlugin extends Plugin {
   ): Promise<void> {
     if (this.vaultLockInProgress) return;
     this.vaultLockInProgress = true;
+    this.lockEpoch++;
 
     const modal = opts?.showProgressModal ? new ProgressModal(this.app, "Locking vault") : null;
     modal?.open();
