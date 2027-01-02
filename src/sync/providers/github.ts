@@ -366,7 +366,7 @@ export class GitHubSyncProvider implements SyncProvider {
       Accept: "application/vnd.github+json",
       Authorization: `Bearer ${token}`,
       "X-GitHub-Api-Version": "2022-11-28",
-      "User-Agent": "AstralSync-Obsidian/1.0.2",
+      "User-Agent": "AstralSync-Obsidian/1.0.3",
     };
     let body: string | undefined;
     if (bodyObj !== undefined) {
