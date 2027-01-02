@@ -323,7 +323,7 @@ export default class AstralSyncPlugin extends Plugin {
     };
     this.registerDomEvent(window, "beforeunload", clearOnExit);
 
-    // Enforce Read-only preview mode AND prompt unlock when opening locked notes!
+    // Enforce Read-only preview mode and close restored tabs of locked items.
     this.registerEvent(
       this.app.workspace.on("file-open", (file) => {
         if (!file || !(file instanceof TFile)) return;
@@ -344,22 +344,10 @@ export default class AstralSyncPlugin extends Plugin {
               det.scopeId &&
               !this.lockManager.isScopeUnlocked(det.scopeId)
             ) {
-              if (this.unlockPromptInFlight) return;
-              this.unlockPromptInFlight = true;
-              try {
-                const ok = await this.promptUnlockFile(file.path);
-                if (ok) {
-                  if (!isMarkdownPath(file.path)) {
-                    new Notice(
-                      "Attachment unlocked in memory. Use Remove lock (or offline-decrypt) to view images/PDFs in Obsidian.",
-                      6000,
-                    );
-                  }
-                  await this.reloadOpenViewsForPath(file.path);
-                }
-              } finally {
-                this.unlockPromptInFlight = false;
-              }
+              // Never prompt from here: restored or re-focused tabs fire this event too.
+              // Password prompts only follow an explicit open (explorer, link, switcher).
+              this.detachViewsWhere((p) => p === file.path);
+              new Notice("This item is still locked. Open it from the file list to unlock.");
             }
           } catch (err) {
             new Notice(
@@ -1393,23 +1381,26 @@ export default class AstralSyncPlugin extends Plugin {
   }
 
   private detachOpenViewsForScope(scope: LockScopeRecord): void {
-    this.app.workspace.iterateAllLeaves((leaf) => {
-      const fp = (leaf.view as { file?: TFile }).file?.path;
-      if (!fp) return;
-      if (isPathWithinScope(fp, scope)) {
-        leaf.detach();
-      }
-    });
+    this.detachViewsWhere((p) => isPathWithinScope(p, scope));
   }
 
   private detachAllLockedMarkdownViews(): void {
+    this.detachViewsWhere((p) => Boolean(this.lockManager.findLockedBlockingScope(p)));
+  }
+
+  /** Closes file tabs matching `match`, including deferred tabs that have no view.file yet. */
+  private detachViewsWhere(match: (path: string) => boolean): void {
+    const fileViews = ["markdown", "image", "pdf", "audio", "video", "canvas"];
+    const doomed: WorkspaceLeaf[] = [];
     this.app.workspace.iterateAllLeaves((leaf) => {
-      const fp = (leaf.view as { file?: TFile }).file?.path;
-      if (!fp) return;
-      if (this.lockManager.findLockedBlockingScope(fp)) {
-        leaf.detach();
-      }
+      const state = leaf.getViewState();
+      if (!fileViews.includes(state.type)) return;
+      const fp =
+        (leaf.view as { file?: TFile }).file?.path ??
+        (state.state as { file?: string } | undefined)?.file;
+      if (fp && match(fp)) doomed.push(leaf);
     });
+    doomed.forEach((leaf) => leaf.detach());
   }
 
   private collapseMobileLeftSidebar(): void {
@@ -2387,32 +2378,6 @@ export default class AstralSyncPlugin extends Plugin {
       this.openSkippedFilesModal();
     }
     });
-  }
-
-  async promptUnlockFile(logicalPath: string): Promise<boolean> {
-    this.collapseMobileLeftSidebar();
-    const raw = await this.storage.readBytes(logicalPath);
-    const det = detectLockStateFromBytes(logicalPath, raw);
-    if (det.lockState !== "locked" || !det.scopeId) return true;
-    const pw = await this.askPassword({
-      title: "Unlock locked note",
-      subtitle: "Decrypts in memory inside Obsidian. Closing the app locks everything again.",
-      delayHintMs: this.lockManager.getWrongPasswordDelayMs(det.scopeId),
-    });
-    if (!pw) return false;
-    try {
-      await this.lockManager.unlockEnvelopeWithPassword(logicalPath, raw, pw);
-      if (this.state.settings.useSamePasswordForLocks && !this.sessionMainPassword) {
-        this.sessionMainPassword = pw;
-      }
-      await this.markSessionLockState(true);
-      this.updateStatusBar(this.syncEngine.getStatus());
-      this.explorerMask.update();
-      return true;
-    } catch (err) {
-      new Notice(`Unlock failed: ${err instanceof Error ? err.message : String(err)}`);
-      return false;
-    }
   }
 
   async pullAndShowDifferences(): Promise<void> {
