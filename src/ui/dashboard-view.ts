@@ -57,7 +57,13 @@ export class AstralDashboardView extends ItemView {
       el.setText("");
       return;
     }
-    if (st.needsKey) {
+    if (st.needsKey && st.canAutoUnlock) {
+      el.setText(
+        st.keyError
+          ? `Google Drive unlock failed, retrying: ${st.keyError}`
+          : "Google Drive auto-sync unlocking...",
+      );
+    } else if (st.needsKey) {
       el.setText("Google Drive auto-sync waiting (tap Sync once to unlock)");
     } else if (st.running) {
       el.setText("Google Drive updating now...");
@@ -120,7 +126,15 @@ export class AstralDashboardView extends ItemView {
       });
     }
     const refreshBtn = headerActions.createEl("button", { text: "Refresh" });
-    refreshBtn.addEventListener("click", () => void this.render());
+    refreshBtn.addEventListener("click", () => {
+      void this.render().then(() => new Notice("Dashboard refreshed."));
+    });
+    if (!isVaultLocked) {
+      container.createDiv({
+        cls: "astralsync-lock-hint",
+        text: "Lock the vault before exiting to keep your files encrypted on disk.",
+      });
+    }
 
     // Status card (single clean rounded container)
     const statusGroup = container.createDiv({ cls: "astralsync-status-card" });

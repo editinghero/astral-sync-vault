@@ -309,6 +309,8 @@ export default class AstralSyncPlugin extends Plugin {
     this.registerCommands();
     this.registerFileMenu();
     this.registerDriveAutoWatchers();
+    // Edits left unsynced by a force close are picked up on the first cycle.
+    if (this.state.baseManifest) this.driveLocalDirty = true;
     this.addSettingTab(new AstralSyncSettingTab(this.app, this));
 
     const clearOnExit = () => {
@@ -415,6 +417,50 @@ export default class AstralSyncPlugin extends Plugin {
     return Object.values(this.lockManager.getScopes()).some(
       (s) => s.scopeType === "vault" && !this.lockManager.isScopeUnlocked(s.scopeId),
     );
+  }
+
+  private syncKeyUnlockInFlight = false;
+  private syncKeyRetryAtMs = 0;
+  private syncKeyFailures = 0;
+  private syncKeyError = "";
+
+  /**
+   * Derive the sync key from the master password held for this session.
+   * Only derives a key (no upload). Failures back off and retry.
+   */
+  private async autoUnlockSyncKey(force = false): Promise<void> {
+    const password = this.sessionMainPassword;
+    if (
+      !password ||
+      this.state.settings.encryptedBackup === false ||
+      this.syncEngine.hasSyncKey() ||
+      this.syncEngine.getStartupMode() === "read-only" ||
+      !this.syncEngine.getPrimaryProvider()?.isConfigured() ||
+      this.vaultLockInProgress ||
+      this.syncKeyUnlockInFlight ||
+      (!force && Date.now() < this.syncKeyRetryAtMs)
+    ) {
+      return;
+    }
+    this.syncKeyUnlockInFlight = true;
+    try {
+      await this.syncEngine.initializeOrUnlockSyncKey(password);
+      // Locked while we were deriving: drop the key again.
+      if (this.sessionMainPassword !== password || this.vaultLockInProgress) {
+        this.syncEngine.clearSyncKey();
+      }
+      this.syncKeyFailures = 0;
+      this.syncKeyRetryAtMs = 0;
+      this.syncKeyError = "";
+    } catch (err) {
+      this.syncKeyFailures++;
+      this.syncKeyRetryAtMs =
+        Date.now() + Math.min(600_000, 15_000 * 2 ** (this.syncKeyFailures - 1));
+      this.syncKeyError = err instanceof Error ? err.message : String(err);
+    } finally {
+      this.syncKeyUnlockInFlight = false;
+      this.refreshDashboards();
+    }
   }
 
   /**
@@ -1065,6 +1111,8 @@ export default class AstralSyncPlugin extends Plugin {
     dirty: boolean;
     running: boolean;
     needsKey: boolean;
+    canAutoUnlock: boolean;
+    keyError: string;
   } | null {
     if (
       this.driveTimerId === null ||
@@ -1088,11 +1136,16 @@ export default class AstralSyncPlugin extends Plugin {
       needsKey:
         this.state.settings.encryptedBackup !== false &&
         !this.syncEngine.hasSyncKey(),
+      canAutoUnlock: Boolean(this.sessionMainPassword),
+      keyError: this.syncKeyError,
     };
   }
 
   private async runAutoDriveCycle(intervalMs: number): Promise<void> {
     const needsKey = this.state.settings.encryptedBackup !== false;
+    if (needsKey && !this.isAutoSyncBlocked() && !this.state.settings.paused) {
+      await this.autoUnlockSyncKey();
+    }
     if (
       this.isAutoSyncBlocked() ||
       (needsKey && !this.syncEngine.hasSyncKey()) ||
@@ -1160,6 +1213,7 @@ export default class AstralSyncPlugin extends Plugin {
       Math.max(15, this.state.settings.gdrive.pollIntervalSeconds || DEFAULT_GDRIVE_POLL_SECONDS) *
       1000;
     this.driveNextSyncAtMs = Date.now() + ms;
+    void this.autoUnlockSyncKey(true);
     this.driveTimerId = window.setInterval(() => {
       void this.runAutoDriveCycle(ms);
     }, ms);
@@ -2117,9 +2171,7 @@ export default class AstralSyncPlugin extends Plugin {
       }
       await this.markSessionLockState(false);
       onProgress(95, "Unlocking sync key...");
-      if (this.state.settings.encryptedBackup !== false) {
-        void this.syncEngine.initializeOrUnlockSyncKey(password).catch(() => undefined);
-      }
+      void this.autoUnlockSyncKey(true);
       this.refreshLockedViews();
       this.updateStatusBar(this.syncEngine.getStatus());
       onProgress(100, "Unlocked");
@@ -2185,9 +2237,7 @@ export default class AstralSyncPlugin extends Plugin {
     await this.markSessionLockState(false);
 
     onProgress(95, "Unlocking sync key...");
-    if (this.state.settings.encryptedBackup !== false) {
-      void this.syncEngine.initializeOrUnlockSyncKey(password).catch(() => undefined);
-    }
+    void this.autoUnlockSyncKey(true);
 
     this.refreshLockedViews();
     this.updateStatusBar(this.syncEngine.getStatus());

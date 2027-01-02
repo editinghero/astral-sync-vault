@@ -725,3 +725,9 @@ body.astralsync-readonly .markdown-source-view {
   pointer-events: none;
   opacity: 0.9;
 }
+
+.astralsync-lock-hint {
+  margin: -4px 0 12px 0;
+  font-size: var(--font-ui-small);
+  color: var(--text-warning);
+}
